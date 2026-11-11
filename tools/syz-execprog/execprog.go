@@ -54,6 +54,12 @@ var (
 	flagSlowdown   = flag.Int("slowdown", 1, "execution slowdown caused by emulation/instrumentation")
 	flagUnsafe     = flag.Bool("unsafe", false, "use unsafe program deserialization mode")
 	flagGlob       = flag.String("glob", "", "run glob expansion request")
+	flagKcovDevice = flag.String("kcov_device", "", "Darwin KEXT coverage device for Pishi/KextFuzz "+
+		"(e.g. /dev/pishi); required for -cover on darwin, the executor opens it via ioctl")
+	flagKextID  = flag.Int("kext_id", 1, "KEXT bundle id passed to Pishi via FUZZER_IOCTL_START (ignored by KextFuzz)")
+	flagResults = flag.String("results", "", "append one JSON line per executed program to this file: its index "+
+		"in the input, and per call the name, errno and coverage PCs; fsync'd after every program so the "+
+		"lines written before a kernel panic survive it")
 
 	// The in the stress mode resembles simple unguided fuzzer.
 	// This mode can be used as an intermediate step when porting syzkaller to a new OS,
@@ -126,7 +132,7 @@ func main() {
 	if *flagDebug {
 		env |= flatrpc.ExecEnvDebug
 	}
-	cover := *flagSignal || *flagHints || *flagCoverFile != ""
+	cover := *flagSignal || *flagHints || *flagCoverFile != "" || *flagResults != ""
 	if cover {
 		env |= flatrpc.ExecEnvSignal
 	}
@@ -143,8 +149,17 @@ func main() {
 		flag.Usage()
 		os.Exit(1)
 	}
+	var results *resultsWriter
+	if *flagResults != "" {
+		results, err = newResultsWriter(*flagResults, progs)
+		if err != nil {
+			tool.Fail(err)
+		}
+		defer results.close()
+	}
 	rpcCtx, done := context.WithCancel(context.Background())
 	ctx := &Context{
+		results:   results,
 		target:    target,
 		done:      done,
 		progs:     progs,
@@ -174,9 +189,12 @@ func main() {
 				Cover:      cover,
 				Sandbox:    sandbox,
 				SandboxArg: int64(*flagSandboxArg),
+				KcovDevice: *flagKcovDevice,
 			},
-			Procs:    *flagProcs,
-			Slowdown: *flagSlowdown,
+			Procs:      *flagProcs,
+			Slowdown:   *flagSlowdown,
+			KcovDevice: *flagKcovDevice,
+			KextID:     *flagKextID,
 		},
 		Executor:         *flagExecutor,
 		HandleInterrupts: true,
@@ -200,6 +218,7 @@ type Context struct {
 	posMu       sync.Mutex
 	rs          rand.Source
 	coverFile   string
+	results     *resultsWriter
 	output      bool
 	signal      bool
 	hints       bool
@@ -254,7 +273,7 @@ func (ctx *Context) Next() *queue.Request {
 	}
 	if ctx.hints {
 		req.ExecOpts.ExecFlags |= flatrpc.ExecFlagCollectComps
-	} else if ctx.signal || ctx.coverFile != "" {
+	} else if ctx.signal || ctx.coverFile != "" || ctx.results != nil {
 		req.ExecOpts.ExecFlags |= flatrpc.ExecFlagCollectSignal | flatrpc.ExecFlagCollectCover
 	}
 	req.OnDone(ctx.Done)
@@ -281,6 +300,9 @@ func (ctx *Context) doneGlob(req *queue.Request, res *queue.Result) bool {
 }
 
 func (ctx *Context) Done(req *queue.Request, res *queue.Result) bool {
+	if ctx.results != nil {
+		ctx.results.write(req.Prog, res)
+	}
 	if res.Info != nil {
 		ctx.printCallResults(res.Info)
 		if ctx.hints {
