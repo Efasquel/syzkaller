@@ -52,6 +52,16 @@ func (ctx *checkContext) startFeaturesCheck() {
 			ctx.features <- featureResult{feat, "disabled by user"}
 			continue
 		}
+		if feat == flatrpc.FeatureExtraCoverage && ctx.cfg.KcovDevice != "" {
+			// A kext coverage device (Pishi, KextFuzz) has one buffer, bound to the
+			// one thread that last started it. "Extra" coverage would read that same
+			// buffer again after every call and report it as a call of its own --
+			// a 33-call program then overflows the 64-slot output (SYZFAIL "too many
+			// calls in output") -- and its reset re-targets the device to the main
+			// thread, away from the call being measured.
+			ctx.features <- featureResult{feat, "not supported with a kext coverage device"}
+			continue
+		}
 		go func() {
 			envFlags, execFlags := ctx.featureToFlags(feat)
 			req := &queue.Request{
