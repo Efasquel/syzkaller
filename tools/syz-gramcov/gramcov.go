@@ -24,6 +24,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -61,12 +62,18 @@ var (
 	flagSeeds    = flag.String("seeds", "", "directory of .syz programs to start the corpus from")
 	flagExecutor = flag.String("executor", "", "syz-executor to run (default: the config's syzkaller bin)")
 	flagDebug    = flag.Bool("debug", false, "executor debug output")
+	flagBlocks   = flag.String("blocks", "", "with -config, print every instrumented basic block of the kext "+
+		"with this bundle id (e.g. com.apple.iokit.IOHIDFamily) in the config's kernel_obj, one 0x%x PC "+
+		"per line, the same values a run covers, and exit; runs nothing")
 )
 
 func main() {
 	defer tool.Init()()
 	if *flagCheck {
 		os.Exit(check())
+	}
+	if *flagBlocks != "" {
+		os.Exit(blocks())
 	}
 	if *flagConfig == "" || *flagOut == "" {
 		tool.Failf("need -config and -out (or -check)")
@@ -132,6 +139,35 @@ func main() {
 	if err := runEval(p); err != nil {
 		tool.Fail(err)
 	}
+}
+
+// blocks prints the denominator of a kext's coverage: every basic block the
+// Pishi BKC instruments in it. Covered PCs are a subset of this list.
+func blocks() int {
+	if *flagConfig == "" {
+		tool.Failf("-blocks needs -config (for kernel_obj)")
+	}
+	cfg, err := mgrconfig.LoadFile(*flagConfig)
+	if err != nil {
+		tool.Fail(err)
+	}
+	fi, err := loadFuncIndex(cfg)
+	if err != nil {
+		tool.Fail(err)
+	}
+	for _, unit := range fi.impl.Units {
+		if unit.Name != *flagBlocks {
+			continue
+		}
+		w := bufio.NewWriter(os.Stdout)
+		for _, pc := range unit.PCs {
+			fmt.Fprintf(w, "0x%x\n", pc)
+		}
+		w.Flush()
+		return 0
+	}
+	tool.Failf("no unit %q in %v", *flagBlocks, cfg.KernelObjFile)
+	return 1
 }
 
 func check() int {
