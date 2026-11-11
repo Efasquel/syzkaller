@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/syzkaller/pkg/cover"
 	"github.com/google/syzkaller/pkg/cover/backend"
@@ -48,9 +49,15 @@ type Config struct {
 	FilterSignal      bool
 	PrintMachineCheck bool
 	// Abort early on syz-executor not replying to requests and print extra debugging information.
-	DebugTimeouts  bool
-	Procs          int
-	Slowdown       int
+	DebugTimeouts bool
+	Procs         int
+	Slowdown      int
+	// ProgramTimeout, when set, replaces the target's per-program timeout. The
+	// executor waits for a call that has not returned until programTimeout/6
+	// after the program started (833 ms at the default 5 s), so a kext call
+	// that blocks (IOSurface's wait_shared_event) costs that on every program
+	// holding it; a VM-less evaluation run can afford a shorter wait.
+	ProgramTimeout time.Duration
 	KcovDevice     string
 	KextID         int
 	Workdir        string
@@ -233,12 +240,16 @@ func newImpl(cfg *Config, mgr Manager) *server {
 	cfg.Procs = min(cfg.Procs, prog.MaxPids)
 	checker := vminfo.New(&cfg.Config)
 	baseSource := queue.DynamicSource(checker)
+	timeouts := sysTarget.Timeouts(cfg.Slowdown)
+	if cfg.ProgramTimeout > 0 {
+		timeouts.Program = cfg.ProgramTimeout
+	}
 	return &server{
 		cfg:         cfg,
 		mgr:         mgr,
 		target:      cfg.Target,
 		sysTarget:   sysTarget,
-		timeouts:    sysTarget.Timeouts(cfg.Slowdown),
+		timeouts:    timeouts,
 		runners:     make(map[int]*Runner),
 		checker:     checker,
 		baseSource:  baseSource,

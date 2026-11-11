@@ -62,7 +62,10 @@ var (
 	flagSeeds    = flag.String("seeds", "", "directory of .syz programs to start the corpus from")
 	flagExecutor = flag.String("executor", "", "syz-executor to run (default: the config's syzkaller bin)")
 	flagDebug    = flag.Bool("debug", false, "executor debug output")
-	flagBlocks   = flag.String("blocks", "", "with -config, print every instrumented basic block of the kext "+
+	flagProgTO   = flag.Duration("program_timeout", 0, "replace the executor's per-program timeout "+
+		"(default 5s). It waits for a call that has not returned until 1/6 of it after the program "+
+		"started, so a shorter one bounds what a blocking call costs each program holding it")
+	flagBlocks = flag.String("blocks", "", "with -config, print every instrumented basic block of the kext "+
 		"with this bundle id (e.g. com.apple.iokit.IOHIDFamily) in the config's kernel_obj, one 0x%x PC "+
 		"per line, the same values a run covers, and exit; runs nothing")
 )
@@ -96,6 +99,8 @@ func main() {
 		Seeds:      *flagSeeds,
 		Funcs:      *flagFuncs,
 		Debug:      *flagDebug,
+
+		ProgramTimeout: *flagProgTO,
 	}
 	if *flagExecutor != "" {
 		p.Executor = *flagExecutor

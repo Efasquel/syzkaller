@@ -64,6 +64,10 @@ type RunParams struct {
 	Funcs       bool
 	Debug       bool
 	FuncsReason string // why the function report is off, when it is
+	// ProgramTimeout replaces the executor's per-program timeout when > 0 (see
+	// rpcserver.Config.ProgramTimeout): a shorter one bounds what a blocking call
+	// costs each program that holds it.
+	ProgramTimeout time.Duration
 }
 
 type runner struct {
@@ -154,10 +158,11 @@ func runEval(p *RunParams) error {
 				SandboxArg: cfg.SandboxArg,
 				KcovDevice: cfg.KextCoverage.KcovDevice,
 			},
-			Procs:      cfg.Procs,
-			Slowdown:   cfg.Timeouts.Slowdown,
-			KcovDevice: cfg.KextCoverage.KcovDevice,
-			KextID:     cfg.KextCoverage.KextID,
+			Procs:          cfg.Procs,
+			Slowdown:       cfg.Timeouts.Slowdown,
+			ProgramTimeout: p.ProgramTimeout,
+			KcovDevice:     cfg.KextCoverage.KcovDevice,
+			KextID:         cfg.KextCoverage.KextID,
 		},
 		Executor:         executor,
 		Dir:              execDir,
