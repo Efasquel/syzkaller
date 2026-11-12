@@ -2106,6 +2106,98 @@ class BoxRunnerTest(unittest.TestCase):
         self.states["a"] = {"status": "running"}
         self.assertIn("running now", "\n".join(fc.queue_lines(q)))
 
+    # --- fresh boot ----------------------------------------------------------
+
+    class _Rebooted(Exception):
+        """The box went down: shutdown takes the runner with it."""
+
+    def _fresh(self, reboot_rc=0, boot=1000.0):
+        """Patches for a campaign "a" with fresh_boot: the reboot command (its
+        calls recorded in self.reboots) and the boot time."""
+        self.reboots = []
+
+        def run(cmd, **kw):
+            self.reboots.append(cmd)
+            return types.SimpleNamespace(returncode=reboot_rc, stdout="")
+
+        def sleep(s):
+            if self.reboots and reboot_rc == 0:
+                raise self._Rebooted()         # the box goes down during the wait
+
+        return [mock.patch.object(fc, "_load_def", lambda n: {"items": [], "fresh_boot": True}),
+                mock.patch.object(fc.subprocess, "run", run),
+                mock.patch.object(fc.time, "sleep", sleep),
+                mock.patch.object(fc, "boot_epoch", lambda: boot)]
+
+    def test_a_fresh_boot_campaign_reboots_once_then_starts_on_the_new_boot(self):
+        self._queue("a")
+        with contextlib.ExitStack() as st:
+            for p in self._fresh(boot=1000.0):
+                st.enter_context(p)
+            st.enter_context(mock.patch.object(fc, "cmd_run", self._ends({})))
+            with self.assertRaises(self._Rebooted):
+                fc.cmd_run_box()
+        self.assertEqual(self.ran, [])                            # not started on the old boot
+        self.assertEqual(self.reboots, [fc.tri.REBOOT_CMD])
+        marker = json.loads(fc.fresh_boot_marker("a").read_text())
+        self.assertEqual(marker["result"], "rebooting")
+        # After the reboot the agent relaunches: the boot is later than the request.
+        with contextlib.ExitStack() as st:
+            for p in self._fresh(boot=marker["asked"] + 60):
+                st.enter_context(p)
+            st.enter_context(mock.patch.object(fc, "cmd_run", self._ends({"a": {"status": "done"}})))
+            st.enter_context(mock.patch.object(fc.boxqueue, "head", side_effect=["a", None]))
+            st.enter_context(mock.patch.object(fc.time, "sleep", side_effect=StopIteration))
+            with self.assertRaises(StopIteration):                # queue empty: it waits
+                fc.cmd_run_box()
+        self.assertEqual(self.ran, ["a"])
+        self.assertEqual(self.reboots, [])                        # no second reboot
+
+    def test_a_refused_reboot_starts_the_campaign_on_this_boot(self):
+        self._queue("a")
+        with contextlib.ExitStack() as st:
+            for p in self._fresh(reboot_rc=1):
+                st.enter_context(p)
+            st.enter_context(mock.patch.object(fc, "cmd_run", self._ends({"a": {"status": "done"}})))
+            st.enter_context(mock.patch.object(fc.boxqueue, "head", side_effect=["a", "a", None]))
+            with self.assertRaises(StopIteration):
+                fc.cmd_run_box()
+        self.assertEqual(self.reboots, [fc.tri.REBOOT_CMD])       # tried once, not in a loop
+        self.assertEqual(self.ran, ["a"])
+        self.assertEqual(json.loads(fc.fresh_boot_marker("a").read_text())["result"], "failed")
+
+    def test_a_campaign_resuming_after_a_panic_does_not_reboot(self):
+        self._queue("a")
+        self.states["a"] = {"status": "running"}
+        with contextlib.ExitStack() as st:
+            for p in self._fresh():
+                st.enter_context(p)
+            st.enter_context(mock.patch.object(fc, "cmd_run", self._ends({"a": {"status": "done"}})))
+            st.enter_context(mock.patch.object(fc.boxqueue, "head", side_effect=["a", None]))
+            st.enter_context(mock.patch.object(fc.time, "sleep", side_effect=StopIteration))
+            with self.assertRaises(StopIteration):
+                fc.cmd_run_box()
+        self.assertEqual(self.reboots, [])
+        self.assertEqual(self.ran, ["a"])
+
+    def test_the_box_does_not_reboot_while_another_tool_holds_the_device(self):
+        self._queue("a")
+        busy = [[("syz-gramcov", 7, "/u/fuzz-eval/syz-gramcov -config x.cfg")]]
+        seen_busy = []
+        with contextlib.ExitStack() as st:
+            for p in self._fresh(reboot_rc=1):
+                st.enter_context(p)
+            st.enter_context(mock.patch.object(
+                fc, "box_busy", lambda: (seen_busy.append(len(busy)), busy.pop(0) if busy else [])[1]))
+            st.enter_context(mock.patch.object(fc, "cmd_run", self._ends({"a": {"status": "done"}})))
+            st.enter_context(mock.patch.object(fc.boxqueue, "head", side_effect=["a", "a", "a", None]))
+            with self.assertRaises(StopIteration):
+                fc.cmd_run_box()
+        # first pass waited on syz-gramcov; the reboot was only tried once it was gone
+        self.assertEqual(seen_busy[0], 1)
+        self.assertEqual(self.reboots, [fc.tri.REBOOT_CMD])
+        self.assertEqual(self.ran, ["a"])
+
     def test_the_global_brake_stops_the_box_before_anything_runs(self):
         self._queue("a")
         (self.dir / "STOP").write_text("")
@@ -2316,6 +2408,12 @@ class NewPlanTest(unittest.TestCase):
         plan3 = json.loads((self.dir / "campaigns" / "c3" / "campaign.json").read_text())
         self.assertEqual(plan3["defaults"]["max_hours"], fc.planlib.DEFAULTS["max_hours"])
         self.assertIs(plan3["watch_window"], False)
+        self.assertIs(plan2["fresh_boot"], False)                 # opt-in: off by default
+        with contextlib.redirect_stdout(io.StringIO()):
+            fc.cmd_new("c4", [], copy="c", fresh_boot=True)
+            fc.cmd_new("c5", [], copy="c4", fresh_boot=False)     # --no-fresh-boot wins over the copy
+        self.assertIs(json.loads((self.dir / "campaigns" / "c4" / "campaign.json").read_text())["fresh_boot"], True)
+        self.assertIs(json.loads((self.dir / "campaigns" / "c5" / "campaign.json").read_text())["fresh_boot"], False)
         # legacy campaigns are read-only: install refuses, status still reads them
         (self.dir / "campaigns" / "old.json").write_text(json.dumps({"configs": [cfg]}))
         with self.assertRaises(SystemExit):
@@ -2598,6 +2696,15 @@ class BoxBusyPrecision(unittest.TestCase):
         self.assertEqual(self._busy([
             (os.getpid(), "/Users/Shared/fuzz-run/bin/syz-manager -config /x.cfg"),
         ]), [])
+
+    def test_a_standalone_tool_on_the_device_is_found_whoever_runs_it(self):
+        got = self._busy([
+            (20, "/Users/wan/fuzz-eval/syz/bin/darwin_arm64/syz-gramcov -config /x.cfg -execs 8000"),
+            (21, "/Users/Shared/fuzz-run/bin/darwin_arm64/syz-execprog -cover prog.syz"),
+            (22, "/bin/zsh -c tail -f syz-gramcov.log"),          # a mention, not the tool
+        ])
+        self.assertEqual([(w, p) for w, p, _ in got],
+                         [("syz-gramcov", 20), ("syz-execprog", 21)])
 
     def test_status_watch_is_not_a_running_campaign(self):
         self.assertEqual(self._busy([

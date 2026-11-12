@@ -373,6 +373,11 @@ class NormalizedShapeTest(TreeTest):
         self.assertIs(off["watch_window"], False)
         with self.assertRaises(ValueError):
             pl.normalize(dict(p, watch_window="no"), self.root)
+        # fresh_boot is opt-in: off unless the plan says so, and a boolean
+        self.assertIs(n["fresh_boot"], False)
+        self.assertIs(pl.normalize(dict(p, fresh_boot=True), self.root)["fresh_boot"], True)
+        with self.assertRaises(ValueError):
+            pl.normalize(dict(p, fresh_boot="yes"), self.root)
         self.assertEqual(n["defaults"], {"max_hours": 2, "max_plateau_hours": None,
                                          "reuse_known_culprits": True})
         self.assertEqual(n["limits"], {"max_crashes": 7, "min_free_gb": 20.0,

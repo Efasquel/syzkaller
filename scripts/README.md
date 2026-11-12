@@ -70,6 +70,23 @@ of every script and library in this directory, see [docs/OVERVIEW.md](docs/OVERV
    campaign would hit those too; after fixing it, `resume <name>` and restart
    the agent: `sudo launchctl kickstart -k gui/$(id -u fuzz)/com.fuzz-campaign.box.runner`.
 
+   **Fresh boot (opt-in).** `new … --fresh-boot` makes the box reboot before the
+   campaign's first start, so it begins on a boot nothing else has run on;
+   after the reboot, auto-login relaunches the agent and the campaign starts.
+   It only applies to a campaign that has never started (one resuming after a
+   panic is already on a fresh boot), and the box first waits until nothing
+   else holds `/dev/pishi` -- a campaign, `syz-gramcov`, `syz-execprog` --
+   since the reboot would kill it. It needs the runner's user to reboot with no
+   password; without that the campaign starts on the current boot and the log
+   says why. `doctor` checks it.
+
+        # /etc/sudoers.d/fuzz (edit with `sudo visudo -f /etc/sudoers.d/fuzz`)
+        fuzz ALL=(root) NOPASSWD: /sbin/shutdown -r now
+
+   A reboot closes every session on the Mac, yours included; only fuzz comes
+   back by itself (auto-login). So only use it for campaigns queued while you
+   are not working on the box. `--no-fresh-boot` turns it off on a `--copy`.
+
 5. Watch it.
 
         $ /usr/bin/python3 scripts/fuzz-campaign.py status          # the box: queue + current campaign

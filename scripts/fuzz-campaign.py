@@ -3005,6 +3005,61 @@ def cmd_run(name):
 BOX_MOVES_ON = ("user", "max_crashes", "triage")
 
 
+# --- fresh boot ----------------------------------------------------------------
+# A campaign with "fresh_boot" (opt-in, `new --fresh-boot`) starts on a boot
+# nothing else has run on: before its first start the box reboots, and the agent,
+# relaunched by auto-login, finds the campaign still at the head of the queue.
+# A marker in run/ records when the reboot was asked for; a boot later than that
+# is the fresh one, so the campaign starts instead of rebooting again. Only a
+# campaign that has never started asks: one resuming after a panic is already
+# on a fresh boot, and rebooting again would only cost it time.
+FRESH_BOOT_WAIT_SECONDS = 300       # how long to wait for shutdown to take the box down
+
+
+def fresh_boot_marker(name):
+    return RUN_DIR / ("%s.fresh-boot" % name)
+
+
+def fresh_boot_needed(name, d, st):
+    """True when `name` asks for a fresh boot and this boot is not the one it asked for."""
+    if not d.get("fresh_boot") or st.get("status", "new") != "new":
+        return False
+    marker = read_json(fresh_boot_marker(name))
+    if not isinstance(marker, dict):
+        return True
+    if marker.get("result") == "failed":
+        return False                    # the reboot did not happen: start without it
+    boot = boot_epoch()
+    if boot is None:
+        return False                    # cannot tell; never reboot in a loop over it
+    return boot <= float(marker.get("asked") or 0)
+
+
+def reboot_for_fresh_boot(name):
+    """Reboot the box for `name`'s fresh boot. Returns only when the reboot did
+    not happen; the marker then says so, and the campaign starts without it."""
+    marker = fresh_boot_marker(name)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    write_json(marker, {"asked": time.time(), "result": "rebooting"})
+    try:
+        p = subprocess.run(tri.REBOOT_CMD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, timeout=60)
+        ok, why = p.returncode == 0, (p.stdout or "").strip() or "exit %d" % p.returncode
+    except (OSError, subprocess.SubprocessError) as e:
+        ok, why = False, str(e)
+    if ok:
+        deadline = time.time() + FRESH_BOOT_WAIT_SECONDS
+        while time.time() < deadline:
+            time.sleep(5)               # shutdown takes this process down with the box
+        why = "the box was still up %ds after `%s`" % (FRESH_BOOT_WAIT_SECONDS,
+                                                       " ".join(tri.REBOOT_CMD))
+    log("fresh boot for %s did not happen (%s); it starts on this boot. Let %s reboot "
+        "with no password: `%s ALL=(root) NOPASSWD: /sbin/shutdown -r now` in "
+        "/etc/sudoers.d/fuzz" % (name, why, getpass.getuser(), getpass.getuser()))
+    write_json(marker, {"asked": read_json(marker).get("asked"), "result": "failed",
+                        "why": why})
+
+
 def box_next_move(status, halt_reason):
     """What the box does once a campaign's driver returned: ("next", status)
     to record it and start the next campaign, or ("stop", why)."""
@@ -3049,7 +3104,7 @@ def cmd_run_box(idle_seconds=10):
             continue
         waiting = False
         try:
-            _load_def(name)
+            d = _load_def(name)
         except ValueError as e:
             log("queue: %s cannot be read, dropped from the queue: %s" % (name, e))
             boxqueue.finish(qp, name, "error", str(e), now_iso())
@@ -3075,6 +3130,11 @@ def cmd_run_box(idle_seconds=10):
             time.sleep(idle_seconds)
             continue
         waiting = False
+        if fresh_boot_needed(name, d, st):
+            # Checked after the busy wait: a reboot would kill whatever holds the box.
+            log("box: %s asks for a fresh boot; rebooting before it starts" % name)
+            reboot_for_fresh_boot(name)
+            continue                    # still up: the marker says start without it
         log("box: running %s" % name)
         try:
             cmd_run(name)
@@ -3244,7 +3304,8 @@ def cmd_log(name, follow=False, lines=40, item=None, triage_job=None, kind=None)
 def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=None,
             min_free_gb=None, crashloop_limit=None, crashloop_min_execs=None,
             triage_max_boots=None, max_plateau_hours=None, reuse_known_culprits=None,
-            watch_window=None, force=False, strict=False, description=None, copy=None):
+            watch_window=None, force=False, strict=False, description=None, copy=None,
+            fresh_boot=None):
     """Create campaigns/<name>/: campaign.json, state.json (new), README.md.
 
     The campaign references hand-written configs; it does not run them -- `install`
@@ -3279,7 +3340,7 @@ def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=Non
         plan = {"name": name, "description": (description or "").strip(),
                 "clock": planlib.DEFAULT_CLOCK,
                 "defaults": dict(planlib.DEFAULTS),
-                "items": [], "limits": {}, "watch_window": True}
+                "items": [], "limits": {}, "watch_window": True, "fresh_boot": False}
         plan["items"] = [{"config": c} for c in configs for _ in range(max(1, repeat))]
     for c in [it["config"] for it in plan["items"]]:
         cp = Path(c) if os.path.isabs(c) else REPO_ROOT / c
@@ -3304,6 +3365,8 @@ def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=Non
         plan["defaults"]["reuse_known_culprits"] = bool(reuse_known_culprits)
     if watch_window is not None:
         plan["watch_window"] = bool(watch_window)
+    if fresh_boot is not None:
+        plan["fresh_boot"] = bool(fresh_boot)
     for k, v in (("max_crashes", max_crashes), ("min_free_gb", min_free_gb),
                  ("crashloop_limit", crashloop_limit), ("crashloop_min_execs", crashloop_min_execs),
                  ("triage_max_boots", triage_max_boots)):
@@ -4326,6 +4389,13 @@ def cmd_doctor(name):
 
     # A probe that hangs leaves an executor holding /dev/pishi until a reboot;
     # triage reboots by itself only if sudo lets this user run shutdown.
+    if d.get("fresh_boot"):
+        if can_reboot():
+            add("OK", "fresh_boot: the box reboots before this campaign's first start")
+        else:
+            add("WARN", "fresh_boot is set but %s cannot reboot with no password: the "
+                        "campaign will start on the current boot. Add to /etc/sudoers.d/fuzz: "
+                        "`%s ALL=(root) NOPASSWD: /sbin/shutdown -r now`" % (me, me))
     if can_reboot():
         add("OK", "triage can reboot after a hang (sudo -n %s)" % " ".join(tri.REBOOT_CMD[2:]))
     else:
@@ -4741,8 +4811,12 @@ def stop_campaign_session(name):
 
 
 # --- the reliable stop ------------------------------------------------------
+STANDALONE_FUZZERS = ("syz-gramcov", "syz-execprog")
+
+
 def box_busy():
-    """[(what, pid, cmd)] of processes actually driving the box.
+    """[(what, pid, cmd)] of processes actually driving the box: a campaign's
+    manager or supervisor, or a standalone tool on /dev/pishi (STANDALONE_FUZZERS).
 
     running_processes() substring-matches the whole command line. That is right
     for the stop paths, which filter again by binary path, and wrong here: a shell
@@ -4758,6 +4832,12 @@ def box_busy():
         base = Path(parts[0]).name if parts else ""
         if base == "syz-manager":
             out.append(("syz-manager", pid, cmd))
+            continue
+        # Tools that drive /dev/pishi on their own -- a grammar evaluation, a hand
+        # run -- whoever runs them. No campaign starts these, so one alive is
+        # always someone else's: starting beside it collides, rebooting kills it.
+        if base in STANDALONE_FUZZERS:
+            out.append((base, pid, cmd))
             continue
         # A supervisor is an interpreter (or the shebang'd script) running THIS
         # script's `run` subcommand. Requiring argv[0] to be one of those keeps a
@@ -5794,6 +5874,12 @@ def main():
                          "re-minimizing it (default: every item pays its own triage)")
     sp.add_argument("--no-watch-window", dest="watch_window", action="store_const", const=False,
                     help="do not open a Terminal running `status -w` at each driver start")
+    sp.add_argument("--fresh-boot", dest="fresh_boot", action="store_const", const=True,
+                    help="the box reboots before this campaign's first start, so it begins on a "
+                         "boot nothing else has run on (needs passwordless `sudo shutdown -r` "
+                         "for the runner's user; default: no reboot)")
+    sp.add_argument("--no-fresh-boot", dest="fresh_boot", action="store_const", const=False,
+                    help="with --copy: do not reboot, even if the copied campaign did")
     sp.add_argument("--strict", action="store_true", help="treat drift from box.json as an error")
     sp.add_argument("-m", "--description", help="what this campaign is for; seeds campaigns/<name>/README.md")
     sp.add_argument("--force", action="store_true")
@@ -5950,7 +6036,7 @@ def main():
                 triage_max_boots=args.triage_max_boots, max_plateau_hours=args.max_plateau_hours,
                 reuse_known_culprits=args.reuse_known_culprits, watch_window=args.watch_window,
                 force=args.force, strict=args.strict, description=args.description,
-                copy=args.copy)
+                copy=args.copy, fresh_boot=args.fresh_boot)
     elif args.cmd == "readme":
         sys.exit(cmd_readme(args.name))
     elif args.cmd == "migrate":

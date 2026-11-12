@@ -195,6 +195,10 @@ def normalize(plan, root):
 
     if not isinstance(out.setdefault("watch_window", True), bool):
         problems.append("watch_window must be true or false")
+    # Opt-in: the box reboots before this campaign's first start, so it begins on
+    # a boot nothing else has run on (fuzz-campaign.py fresh_boot_needed).
+    if not isinstance(out.setdefault("fresh_boot", False), bool):
+        problems.append("fresh_boot must be true or false")
 
     items = out.get("items")
     if not isinstance(items, list) or not items:
