@@ -275,6 +275,11 @@ type KextCoverageConfig struct {
 	KextID int `json:"kext_id,omitempty"`
 	// CoverLog is an optional path to a file where new coverage PCs are appended.
 	CoverLog string `json:"cover_log,omitempty"`
+	// CmpLog enables comparison tracing (Pishi only): the fuzzer then uses comparison
+	// operands for hints mutations. It needs a Pishi kext with cmplog support and a kernel
+	// collection instrumented with INSTRUMENT_CMP; without the latter, hints jobs get no
+	// comparisons and only waste executions.
+	CmpLog bool `json:"cmplog,omitempty"`
 }
 
 // These options are not guaranteed to be backward/forward compatible and

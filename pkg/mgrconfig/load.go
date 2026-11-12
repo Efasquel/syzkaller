@@ -212,6 +212,9 @@ func Complete(cfg *Config) error {
 	if cfg.KextCoverage.KextID == 0 {
 		cfg.KextCoverage.KextID = 1
 	}
+	if cfg.KextCoverage.CmpLog && cfg.KextCoverage.KcovDevice == "" {
+		return fmt.Errorf("kext_coverage.cmplog needs kext_coverage.kcov_device")
+	}
 	// On Darwin, kernel-extension coverage is collected by a Pishi/KextFuzz device;
 	// without it the executor cannot collect coverage and the /cover page will be
 	// empty. Warn loudly but keep running, since a run may proceed without coverage.

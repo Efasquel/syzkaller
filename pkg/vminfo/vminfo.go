@@ -57,6 +57,9 @@ type Config struct {
 	// KcovDevice is the Darwin KEXT coverage device path (e.g. /dev/pishi).
 	// When non-empty, the coverage feature probe skips the "got no coverage" check.
 	KcovDevice string
+	// KcovComparisons enables comparison tracing through KcovDevice (Pishi cmplog);
+	// the comparisons feature probe then skips its "got no coverage" check too.
+	KcovComparisons bool
 }
 
 func New(cfg *Config) *Checker {

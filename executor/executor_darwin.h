@@ -16,6 +16,20 @@ struct fuzzer_buf_desc {
 #define FUZZER_IOCTL_UNMAP _IO('K', 30)
 #define FUZZER_IOCTL_KASLR _IOR('K', 60, uint64_t)
 
+// Pishi with comparison tracing: START that also picks what the buffer records.
+// In FUZZER_MODE_CMP it holds kcov_comparison_t records, as write_comparisons()
+// expects. The kext writes FUZZER_START_ACK back; a device that does not know
+// the ioctl (an older Pishi, KextFuzz) leaves ack at 0.
+struct fuzzer_start_args {
+	uint16_t kext;
+	uint16_t mode;
+	uint32_t ack;
+};
+
+#define FUZZER_IOCTL_START_MODE _IOWR('K', 11, struct fuzzer_start_args)
+#define FUZZER_MODE_CMP 1
+#define FUZZER_START_ACK 0x50495348
+
 // On arm64e the kext returns a PAC-signed function pointer: the upper bits hold
 // the signature, the real VA lives in bits 47:0. Drop the signature and
 // sign-extend bit 47 to rebuild the canonical kernel address.
@@ -128,9 +142,7 @@ static void cover_unprotect(cover_t* cov)
 
 static void cover_enable(cover_t* cov, bool collect_comps, bool extra)
 {
-	if (collect_comps)
-		// fail("TRACE_CMP not implemented on darwin");
-		return;
+	// Comparison tracing is chosen per call in cover_reset(), from flag_comparisons.
 	if (extra)
 		// fail("Extra coverage collection not implemented on darwin");
 		return;
@@ -139,6 +151,14 @@ static void cover_enable(cover_t* cov, bool collect_comps, bool extra)
 static void cover_reset(cover_t* cov)
 {
 	__atomic_store_n((uint64_t*)cov->data, 0, __ATOMIC_RELAXED);
+	if (flag_comparisons) {
+		fuzzer_start_args args = {(uint16_t)kext_id_g, FUZZER_MODE_CMP, 0};
+		if (ioctl(kcov_fd, FUZZER_IOCTL_START_MODE, &args))
+			exitf("FUZZER_IOCTL_START_MODE failed");
+		if (args.ack != FUZZER_START_ACK)
+			fail("comparison tracing needs a Pishi kext built with cmplog support");
+		return;
+	}
 	uint32_t target_id = kext_id_g;
 	if (ioctl(kcov_fd, FUZZER_IOCTL_START, &target_id))
 		exitf("FUZZER_IOCTL_START FAILED");

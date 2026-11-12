@@ -214,6 +214,11 @@ func (ctx *checkContext) featureSucceeded(feat flatrpc.Feature, testProg *prog.P
 			return "got no coverage"
 		}
 	case flatrpc.FeatureComparisons:
+		if ctx.cfg.KcovDevice != "" && ctx.cfg.KcovComparisons {
+			// The probe program never reaches an instrumented KEXT, so it gets no comparisons;
+			// the executor has already failed the probe if the device cannot trace them.
+			break
+		}
 		if len(call.Comps) == 0 {
 			return "got no coverage"
 		}
