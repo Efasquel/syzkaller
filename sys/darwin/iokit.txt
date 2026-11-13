@@ -7,6 +7,10 @@ syz_IOServiceOpen(name ptr[in, string], typ int32, port ptr[out, io_connect_t])
 syz_IOServiceClose(port io_connect_t)
 # syz_IOConnectCallMethod(port io_connect_t, selector int32, input buffer[in], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output buffer[out], outputCnt ptr[in, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[in, len[outputStruct, int64]])
 syz_IOConnectCallMethod(port io_connect_t, selector int32, input ptr[in, array[int64]], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output ptr[in, array[int64]], outputCnt ptr[inout, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, len[outputStruct, int64]])
+# Same as syz_IOConnectCallMethod; returns the connection when the call succeeds,
+# so grammars can sub-type it (resource io_connect_X_after_N[io_connect_X]) and
+# order calls that need this one to have run first.
+syz_IOConnectCallMethodConn(port io_connect_t, selector int32, input ptr[in, array[int64]], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output ptr[in, array[int64]], outputCnt ptr[inout, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, len[outputStruct, int64]]) io_connect_t
 syz_IOConnectCallAsyncMethod(port io_connect_t, selector int32, input ptr[in, array[int64]], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output ptr[in, array[int64]], outputCnt ptr[inout, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, len[outputStruct, int64]])
 
 syz_IOConnectTrap0(port io_connect_t, index int32)

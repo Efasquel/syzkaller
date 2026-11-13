@@ -136,6 +136,21 @@ static long __attribute__((unused)) syz_IOConnectCallMethod(volatile long arg0, 
 	return 0;
 }
 
+// syz_IOConnectCallMethodConn: the same call, but on success it returns the
+// connection itself. A grammar declares it returning a sub-typed connection
+// resource (io_connect_X_after_N), so calls that need selector N to have run
+// first on the connection -- a state guard, e.g. "kIOReturnNotOpen until open"
+// -- take that resource and syzkaller orders them after it.
+static long __attribute__((unused)) syz_IOConnectCallMethodConn(volatile long arg0, volatile long arg1, volatile long arg2, volatile long arg3,
+								volatile long arg4, volatile long arg5, volatile long arg6, volatile long arg7, volatile long arg8,
+								volatile long arg9)
+{
+	long ret = syz_IOConnectCallMethod(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9);
+	if (ret != 0)
+		return -1;
+	return arg0;
+}
+
 static long __attribute__((unused)) syz_IOConnectCallAsyncMethod(volatile long arg0, volatile long arg1, volatile long arg2, volatile long arg3,
 								 volatile long arg4, volatile long arg5, volatile long arg6, volatile long arg7, volatile long arg8,
 								 volatile long arg9)
