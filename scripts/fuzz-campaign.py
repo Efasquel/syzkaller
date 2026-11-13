@@ -195,6 +195,20 @@ DEFAULTS = {
     # direct hang signal, rather than waiting hang_after_seconds to infer one
     # from a stalled counter. Generous, so a legitimately slow program is safe.
     "exec_stuck_seconds": 600,
+    # An executor that survives SIGKILL holds /dev/pishi until the box reboots.
+    # The driver reboots for it (free_device_by_reboot), as triage does after a
+    # hung probe. Set false in a campaign's limits to halt instead -- e.g. when
+    # running a campaign by hand on a machine you are working on.
+    "reboot_on_held_device": True,
+    # Boot-failure guard (settle_after_boot; lib/bootinfo explains Panic Medic).
+    # After a boot the driver waits this long for the PMU's boot-error counters
+    # to read zero -- macOS clears them about ten seconds in -- so that a panic
+    # caused by fuzzing never adds to a count left over from the boot before.
+    "boot_settle_seconds": 60,
+    # A boot that begins with this many failed boots on the counter halts the
+    # campaign: one more and the Mac may come up in recoveryOS, where nothing
+    # relaunches the driver. 0 turns the halt off (the wait and the history stay).
+    "boot_fail_limit": 2,
     # A gap between the driver's last save and the next boot is reboot overhead.
     # Capped, because an unbounded gap is not overhead -- it is the rig sitting
     # idle while you were asleep, and charging that would make the wall clock a
@@ -1131,7 +1145,9 @@ def activity_seconds(s):
 # kind is what you need first -- "did I do this, did the brake, or did the
 # breaker" -- and it is derived here rather than stored so every halt path,
 # including the ones in other commands, gets it for free.
-HALT_KINDS = (("brake", "brake:"), ("user", "by user"), ("crash-loop", "crash loop"),
+HALT_KINDS = (("brake", "brake:"), ("device", "hold the coverage device"),
+              ("boot", "failed boots in a row"),
+              ("user", "by user"), ("crash-loop", "crash loop"),
               ("disk", "low disk"), ("startup", "failed to start"),
               ("triage", "triage"), ("max_crashes", "every item reached max_crashes"))
 
@@ -2729,6 +2745,13 @@ def cmd_run(name):
         s["status"] = "running"
         s["phase"] = s.get("phase") or "fuzzing"
         log("campaign %r: first start" % name)
+    reason = settle_after_boot(name, d)
+    if reason:
+        s["status"] = "halted"
+        s["halt_reason"] = reason
+        save_state(s)
+        log("HALT: %s" % reason)
+        return
     set_activity(s, "booting", "reconciling the last boot")
     log("campaign %r starting: %d item(s), %s of %s clock, phase=%s"
         % (name, len(d["items"]),
@@ -2757,7 +2780,11 @@ def cmd_run(name):
         reconcile_triage_gap(s, d, gap_origin(s, last_save))
     else:
         end = reconcile_boot(s, d)
-        if end != RUN_ALIVE:          # a live manager was fuzzing all along
+        if s.pop("uncharged_reboot", None):
+            # The box rebooted to free the device before an item started: that
+            # time is not the item's (free_device_by_reboot, charge=False).
+            log("the reboot that freed the coverage device is charged to no item")
+        elif end != RUN_ALIVE:        # a live manager was fuzzing all along
             reconcile_gap(s, d, since=gap_origin(s, end if end is not None else last_save))
     s.pop("resumed_at", None)
 
@@ -2781,6 +2808,27 @@ def cmd_run(name):
             save_state(s)
             log("HALT: %s" % reason)
             return
+        # Before a manager is started or resumed, and before the next item is
+        # marked running and its clock stamped: an executor left holding the
+        # device means nothing can start on this boot. Also before the
+        # operator's requests are read -- the reboot would take them with it.
+        # Not while triaging: triage reboots for its own hung probes.
+        if (s["phase"] != "triaging" and d.get("reboot_on_held_device", True)
+                and any(r.get("status") in ("pending", "running")
+                        for r in (s.get("items") or {}).values())):
+            held = executors_holding_device()
+            if held:
+                item = current_item(s, d)
+                running = bool(item) and s["items"].get(item["id"], {}).get("status") == "running"
+                reason = free_device_by_reboot(
+                    s, d, held,
+                    item_paths(name, item)["dir"] if item and d.get("layout") == "plan" else None,
+                    charge=running)
+                s["status"] = "halted"       # reached only when the reboot did not happen
+                s["halt_reason"] = reason
+                save_state(s)
+                log("HALT: %s" % reason)
+                return
         # The definition is re-read every pass (an item appended to it shows
         # up pending), and the operator's requests are taken once per pass:
         # whatever verbs were issued since, in order.
@@ -3005,6 +3053,250 @@ def cmd_run(name):
 BOX_MOVES_ON = ("user", "max_crashes", "triage")
 
 
+# --- rebooting the box -----------------------------------------------------------
+REBOOT_WAIT_SECONDS = 300           # how long to wait for shutdown to take the box down
+
+
+def request_reboot():
+    """Reboot the box (triage's REBOOT_CMD: sudo -n shutdown -r now). Returns
+    only when the reboot did not happen, with why -- sudo refused, or the box
+    was still up REBOOT_WAIT_SECONDS later. On success the shutdown takes this
+    process down; the agent's RunAtLoad brings the driver back after the boot."""
+    try:
+        p = subprocess.run(tri.REBOOT_CMD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, timeout=60)
+        ok, why = p.returncode == 0, (p.stdout or "").strip() or "exit %d" % p.returncode
+    except (OSError, subprocess.SubprocessError) as e:
+        ok, why = False, str(e)
+    if not ok:
+        return why
+    deadline = time.time() + REBOOT_WAIT_SECONDS
+    while time.time() < deadline:
+        time.sleep(5)
+    return "the box was still up %ds after `%s`" % (REBOOT_WAIT_SECONDS,
+                                                    " ".join(tri.REBOOT_CMD))
+
+
+def sudoers_hint():
+    me = getpass.getuser()
+    return ("Let %s reboot with no password: `%s ALL=(root) NOPASSWD: /sbin/shutdown -r now` "
+            "in /etc/sudoers.d/fuzz" % (me, me))
+
+
+# --- boot failures (Panic Medic) --------------------------------------------------
+# Every start of the driver on a new boot is written to run/boot-history.jsonl:
+# the PMU's boot-error counters, the NVRAM entries a failed boot leaves, the
+# newest panic report. macOS keeps its own record for a day at most (its
+# ResetCounter reports stop at 25), so when the Mac does end up in recoveryOS
+# this file is what shows the boots that led there.
+def boot_history_path():
+    return RUN_DIR / "boot-history.jsonl"
+
+
+def newest_panic_report():
+    """Name of the newest *.panic in the system's report folder, or None."""
+    try:
+        reports = [p for p in Path("/Library/Logs/DiagnosticReports").iterdir()
+                   if p.suffix == ".panic"]
+        return max(reports, key=lambda p: p.stat().st_mtime).name if reports else None
+    except OSError:
+        return None
+
+
+def record_boot(name, first, settled, waited):
+    """Append this boot to the history, once: a second campaign started on the
+    same boot adds nothing. Never raises -- a history that cannot be written
+    must not stop a campaign."""
+    boot = boot_epoch()
+    path = boot_history_path()
+    try:
+        last = None
+        if path.exists():
+            lines = path.read_text().splitlines()
+            last = json.loads(lines[-1]) if lines else None
+        if last and boot and abs((last.get("boot") or 0) - boot) < 5:
+            return
+        entry = {"at": now_iso(), "campaign": name, "boot": boot,
+                 "booted": timefmt.fmt_epoch(boot) if boot else None,
+                 "uptime_at_start": round(time.time() - boot) if boot else None,
+                 "since_previous_boot": round(boot - last["boot"])
+                 if last and boot and last.get("boot") else None,
+                 "counters_first": first, "counters_settled": settled, "waited": waited,
+                 "nvram": bootinfo.nvram_boot_vars(), "newest_panic": newest_panic_report()}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(entry, sort_keys=True) + "\n")
+    except (OSError, ValueError) as e:
+        log("boot history not written (%s): %s" % (path, e))
+
+
+def settle_after_boot(name, d):
+    """Wait for the boot-error counters to clear, record the boot, and return a
+    halt reason when too many boots in a row failed (else None).
+
+    The counters are normally zero by the time the driver starts: DumpPanic
+    clears them about ten seconds into a boot and the driver starts after login.
+    Non-zero means that has not happened yet -- or did not work -- and a panic
+    now would add to the count instead of starting from one."""
+    first = bootinfo.pmu_boot_counters()
+    if first is None:
+        record_boot(name, None, None, 0)
+        return None                     # not readable here: nothing to guard on
+    settled, waited = first, 0
+    limit = d.get("boot_settle_seconds", DEFAULTS["boot_settle_seconds"])
+    while (settled["panic"] or settled["fail"]) and waited < limit:
+        if not waited:
+            log("boot: the PMU still counts %d failed boot(s) (panic %d, stage %#x); waiting "
+                "up to %ds for macOS to clear it before touching the device"
+                % (settled["fail"], settled["panic"], settled["stage"], limit))
+        time.sleep(2)
+        waited += 2
+        now = bootinfo.pmu_boot_counters()
+        if now is None:
+            break
+        settled = now
+    record_boot(name, first, settled, waited)
+    worst = max(first["fail"], first["panic"])
+    fail_limit = d.get("boot_fail_limit", DEFAULTS["boot_fail_limit"])
+    if fail_limit and worst >= fail_limit:
+        return ("%d failed boots in a row (limit %d): one more panic may send the Mac to "
+                "recoveryOS, where nothing restarts the campaign. Look at %s, then "
+                "`fuzz-campaign.py resume %s`" % (worst, fail_limit, boot_history_path(), name))
+    if settled["panic"] or settled["fail"]:
+        log("boot: the counter still reads %d failed boot(s) after %ds; continuing"
+            % (settled["fail"], waited))
+    return None
+
+
+# --- a coverage device nothing can free ------------------------------------------
+# The executor holds /dev/pishi exclusively. A program wedged in a kernel call
+# leaves its executor alive -- uninterruptible, or just never finishing its exit
+# -- and every manager started after it dies on "open of kcov device failed".
+# Only a reboot frees the device, so that is what the driver does, BEFORE it
+# starts or resumes an item: an item that never got a manager does not get its
+# clock started either (set1_hooks_30m lost two items to this on 12/11, one to a
+# hang during fuzzing, one to an executor left behind when the previous item
+# ended).
+EXECUTOR_EXIT_GRACE = 20            # seconds a stopped session's executors get to exit
+
+
+def _ps_rows():
+    """[(pid, stat, command)] of every process, or None when ps itself failed."""
+    try:
+        p = subprocess.run(["/bin/ps", "-Ao", "pid,stat,command"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = (p.stdout or "").splitlines()[1:]
+    if not lines:
+        return None
+    rows = []
+    for line in lines:
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit():
+            rows.append((int(parts[0]), parts[1], parts[2]))
+    return rows
+
+
+def our_executors(rows=None):
+    """[(pid, stat, command)] of this tree's syz-executor processes: the built
+    binary, or a copy staged in an exec scratch dir (executor_name renames it,
+    so the path is what identifies it, not the name)."""
+    rows = _ps_rows() if rows is None else rows
+    built = str(REPO_ROOT / "bin") + "/"
+    staged = os.environ.get("SYZ_EXEC_SCRATCH", "/tmp").rstrip("/") + "/syz-exec-"
+    found = []
+    for pid, stat, cmd in rows or []:
+        argv0 = cmd.split(None, 1)[0] if cmd.strip() else ""
+        if argv0.startswith(staged) or (argv0.startswith(built)
+                                        and Path(argv0).name == "syz-executor"):
+            found.append((pid, stat, cmd))
+    return found
+
+
+def _leftover_executors():
+    """This tree's executors when nothing that would own them is running, else
+    None: ps failed (never act blind), or a manager or a standalone tool is up
+    and the executors are its own."""
+    rows = _ps_rows()
+    if rows is None:
+        return None
+    for _, _, cmd in rows:
+        argv0 = cmd.split(None, 1)[0] if cmd.strip() else ""
+        if Path(argv0).name in ("syz-manager",) + STANDALONE_FUZZERS:
+            return None
+    return our_executors(rows)
+
+
+def executors_holding_device(grace=EXECUTOR_EXIT_GRACE):
+    """Executors that hold the device and that nothing on this boot can remove.
+
+    Looked for when no manager or standalone tool is running, so any executor is
+    a leftover. Each is sent SIGKILL -- a stop does not always reap a program's
+    own `exec` child -- and gets `grace` seconds to exit; one wedged in a kernel
+    call (STAT U) only gets the wait, since a signal cannot reach it. Another
+    user's executor is not ours to kill or to reboot for. Returns the survivors
+    as [(pid, stat, command)]: empty in the normal case, at the cost of one ps."""
+    left = _leftover_executors()
+    if not left:
+        return []
+    ours = set()
+    for pid, stat, cmd in left:
+        if stat.startswith("U"):
+            ours.add(pid)
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            ours.add(pid)
+            log("leftover executor pid %d holds the coverage device -- killed (%s)"
+                % (pid, cmd[:60]))
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            log("leftover executor pid %d belongs to another user; left alone" % pid)
+    for _ in range(max(1, int(grace))):
+        if not ours:
+            return []
+        time.sleep(1)
+        left = _leftover_executors()
+        if not left:
+            return []                   # gone, or its owner showed up, or ps failed
+        left = [e for e in left if e[0] in ours]
+        if not left:
+            return []
+    return left
+
+
+def free_device_by_reboot(s, d, held, item_dir=None, charge=True):
+    """Executors nothing can kill hold the device: capture what they are blocked
+    in, then reboot. Returns only when the reboot did not happen, with the halt
+    reason; after a reboot the relaunched driver finds the device free.
+
+    charge=False when no item is running: the reboot is then nobody's overhead
+    (the executor is the previous item's), and the relaunch must not bill it to
+    the item that starts next."""
+    pids = [pid for pid, _, _ in held]
+    log("device held: executor pid(s) %s survived SIGKILL (STAT %s) and hold the "
+        "coverage device; only a reboot frees it"
+        % (", ".join(str(p) for p in pids), "/".join(st for _, st, _ in held)))
+    out = Path(item_dir or STATE_DIR) / "hangs" / time.strftime("%Y%m%d-%H%M%S")
+    # Best-effort and first: the stack names the kernel call, and it is gone
+    # after the reboot.
+    session("diagnose-hang", *pids, "--out", out)
+    s["device_reboots"] = s.get("device_reboots", 0) + 1
+    if not charge:
+        s["uncharged_reboot"] = True
+    set_activity(s, "rebooting", "to free the coverage device (pid %s)" % pids[0], save=False)
+    save_state(s)
+    log("rebooting to free the coverage device: %s" % " ".join(tri.REBOOT_CMD))
+    why = request_reboot()
+    s.pop("uncharged_reboot", None)
+    return ("executor pid(s) %s hold the coverage device and the box could not reboot "
+            "(%s). Reboot it, then `fuzz-campaign.py resume %s`. %s"
+            % (", ".join(str(p) for p in pids), why, s.get("name"), sudoers_hint()))
+
+
 # --- fresh boot ----------------------------------------------------------------
 # A campaign with "fresh_boot" (opt-in, `new --fresh-boot`) starts on a boot
 # nothing else has run on: before its first start the box reboots, and the agent,
@@ -3013,7 +3305,6 @@ BOX_MOVES_ON = ("user", "max_crashes", "triage")
 # is the fresh one, so the campaign starts instead of rebooting again. Only a
 # campaign that has never started asks: one resuming after a panic is already
 # on a fresh boot, and rebooting again would only cost it time.
-FRESH_BOOT_WAIT_SECONDS = 300       # how long to wait for shutdown to take the box down
 
 
 def fresh_boot_marker(name):
@@ -3041,21 +3332,9 @@ def reboot_for_fresh_boot(name):
     marker = fresh_boot_marker(name)
     marker.parent.mkdir(parents=True, exist_ok=True)
     write_json(marker, {"asked": time.time(), "result": "rebooting"})
-    try:
-        p = subprocess.run(tri.REBOOT_CMD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           text=True, timeout=60)
-        ok, why = p.returncode == 0, (p.stdout or "").strip() or "exit %d" % p.returncode
-    except (OSError, subprocess.SubprocessError) as e:
-        ok, why = False, str(e)
-    if ok:
-        deadline = time.time() + FRESH_BOOT_WAIT_SECONDS
-        while time.time() < deadline:
-            time.sleep(5)               # shutdown takes this process down with the box
-        why = "the box was still up %ds after `%s`" % (FRESH_BOOT_WAIT_SECONDS,
-                                                       " ".join(tri.REBOOT_CMD))
-    log("fresh boot for %s did not happen (%s); it starts on this boot. Let %s reboot "
-        "with no password: `%s ALL=(root) NOPASSWD: /sbin/shutdown -r now` in "
-        "/etc/sudoers.d/fuzz" % (name, why, getpass.getuser(), getpass.getuser()))
+    why = request_reboot()
+    log("fresh boot for %s did not happen (%s); it starts on this boot. %s"
+        % (name, why, sudoers_hint()))
     write_json(marker, {"asked": read_json(marker).get("asked"), "result": "failed",
                         "why": why})
 
@@ -3387,6 +3666,7 @@ def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=Non
     campaign_dir(name).mkdir(parents=True, exist_ok=True)
     write_json(campaign_path(name), plan)
     write_json(state_path(name), init_state(name))
+    fresh_boot_marker(name).unlink(missing_ok=True)   # an earlier campaign of this name
     log("created %s" % campaign_dir(name))
     cmd_plan_check(name, strict=strict)
     write_readme(name, p)
@@ -4396,6 +4676,31 @@ def cmd_doctor(name):
             add("WARN", "fresh_boot is set but %s cannot reboot with no password: the "
                         "campaign will start on the current boot. Add to /etc/sudoers.d/fuzz: "
                         "`%s ALL=(root) NOPASSWD: /sbin/shutdown -r now`" % (me, me))
+    counters = bootinfo.pmu_boot_counters()
+    if counters is None:
+        add("INFO", "boot-failure counters are not readable on this machine: no Panic "
+                    "Medic guard (boots are still recorded in %s)" % boot_history_path())
+    elif counters["fail"] or counters["panic"]:
+        add("WARN", "the PMU counts %d failed boot(s) right now (panic %d): macOS has not "
+                    "cleared it yet; the driver waits up to %ds for that, and halts at %d "
+                    "in a row" % (counters["fail"], counters["panic"],
+                                  d.get("boot_settle_seconds", DEFAULTS["boot_settle_seconds"]),
+                                  d.get("boot_fail_limit", DEFAULTS["boot_fail_limit"])))
+    else:
+        add("OK", "no failed boots on the PMU counter (Panic Medic guard: halts at %d in a "
+                  "row; boots are recorded in %s)"
+            % (d.get("boot_fail_limit", DEFAULTS["boot_fail_limit"]), boot_history_path()))
+    if not d.get("reboot_on_held_device", True):
+        add("INFO", "reboot_on_held_device is off: an executor stuck on the coverage "
+                    "device halts the campaign instead of rebooting the box")
+    elif can_reboot():
+        add("OK", "the box reboots by itself when a stuck executor holds the coverage "
+                  "device (limits.reboot_on_held_device: false turns that off)")
+    else:
+        add("WARN", "%s cannot reboot with no password: an executor stuck on the coverage "
+                    "device will halt the campaign until someone reboots. Add to "
+                    "/etc/sudoers.d/fuzz: `%s ALL=(root) NOPASSWD: /sbin/shutdown -r now`"
+            % (me, me))
     if can_reboot():
         add("OK", "triage can reboot after a hang (sudo -n %s)" % " ".join(tri.REBOOT_CMD[2:]))
     else:

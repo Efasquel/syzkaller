@@ -254,19 +254,84 @@ class OrphanExecutorTest(unittest.TestCase):
             self.assertEqual(fs.scratch_processes(
                 "%s/syz-exec-other-0" % fs.EXEC_SCRATCH_BASE), [])
 
+    def test_a_renamed_staged_executor_is_ours_too(self):
+        """executor_name renames the staged copy (bluetoothd): nothing in its
+        command line says syz-executor, only the scratch path does."""
+        staged = "%s/syz-exec-camp.item-1-0/bluetoothd" % fs.EXEC_SCRATCH_BASE
+        with self._ps(["  700 %s exec\n" % staged,
+                       "  701 /usr/sbin/bluetoothd\n"]):                 # the real daemon
+            self.assertEqual([p for p, _ in fs.orphan_executors({})], [700])
+
+    def test_another_users_executor_is_not_reported_stuck(self):
+        """It was never signalled (PermissionError), so 'survived SIGKILL, reboot'
+        would be a false diagnosis; the start goes ahead as it used to."""
+        def eperm(pid, sig):
+            raise PermissionError("nope")
+        with self._ps(["  527 %s exec\n" % fs.EXECUTOR_BIN]), \
+             mock.patch.object(fs, "proc_state", lambda pid: "S"), \
+             mock.patch.object(fs.os, "kill", eperm), \
+             mock.patch.object(fs.time, "sleep", lambda n: None):
+            freed, stuck = fs.reap_orphan_executors({})
+        self.assertEqual((freed, stuck), (0, []))
+
+    def test_a_killed_executor_briefly_uninterruptible_is_waited_for(self):
+        """STAT U at the first look, gone at the third: not wedged. Breaking out
+        on the first U declared a reboot for a process two seconds from exiting."""
+        polls = []
+
+        def ps(*a, **k):
+            polls.append(1)
+            return type("R", (), {"stdout": "PID COMMAND\n" + (
+                "  527 %s exec\n" % fs.EXECUTOR_BIN if len(polls) < 4 else "")})()
+        with mock.patch.object(fs.subprocess, "run", ps), \
+             mock.patch.object(fs, "proc_state", lambda pid: "U"), \
+             mock.patch.object(fs.os, "kill", lambda pid, sig: None), \
+             mock.patch.object(fs.time, "sleep", lambda n: None):
+            freed, stuck = fs.reap_orphan_executors({})
+        self.assertEqual((freed, stuck), (1, []))
+
     def test_nothing_running_is_no_orphans(self):
         with self._ps([]):
             self.assertEqual(fs.orphan_executors({}), [])
 
     def test_reap_kills_a_normal_orphan(self):
         killed = []
-        with self._ps(["  527 %s exec\n" % fs.EXECUTOR_BIN]), \
+        ps = lambda *a, **k: type("R", (), {                      # gone once killed
+            "stdout": "PID COMMAND\n" + ("" if killed else "  527 %s exec\n" % fs.EXECUTOR_BIN)})()
+        with mock.patch.object(fs.subprocess, "run", ps), \
              mock.patch.object(fs, "proc_state", lambda pid: "S"), \
              mock.patch.object(fs.os, "kill", lambda pid, sig: killed.append(pid)), \
              mock.patch.object(fs.time, "sleep", lambda n: None):
             freed, wedged = fs.reap_orphan_executors({})
         self.assertIn(527, killed)
-        self.assertEqual(wedged, [])
+        self.assertEqual((freed, wedged), (1, []))
+
+    def test_an_orphan_that_takes_a_few_seconds_to_die_is_waited_for(self):
+        """One second was not enough for an executor torn down mid-syscall: the
+        start went ahead and the new executor died on a held device."""
+        polls = []
+
+        def ps(*a, **k):
+            polls.append(1)
+            alive = len(polls) < 5                               # exits on the 5th look
+            return type("R", (), {"stdout": "PID COMMAND\n" + (
+                "  527 %s exec\n" % fs.EXECUTOR_BIN if alive else "")})()
+        with mock.patch.object(fs.subprocess, "run", ps), \
+             mock.patch.object(fs, "proc_state", lambda pid: "S"), \
+             mock.patch.object(fs.os, "kill", lambda pid, sig: None), \
+             mock.patch.object(fs.time, "sleep", lambda n: None):
+            freed, stuck = fs.reap_orphan_executors({})
+        self.assertEqual((freed, stuck), (1, []))
+
+    def test_an_orphan_still_alive_after_the_wait_is_reported_stuck(self):
+        """Not in STAT U, yet it never exits: starting a manager beside it fails
+        the same way, so the caller must be told a reboot is needed."""
+        with self._ps(["  527 %s exec\n" % fs.EXECUTOR_BIN]), \
+             mock.patch.object(fs, "proc_state", lambda pid: "E"), \
+             mock.patch.object(fs.os, "kill", lambda pid, sig: None), \
+             mock.patch.object(fs.time, "sleep", lambda n: None):
+            freed, stuck = fs.reap_orphan_executors({})
+        self.assertEqual((freed, stuck), (0, [527]))
 
     def test_a_permission_error_does_not_raise(self):
         """Killing another user's executor needs sudo; that must warn, not crash

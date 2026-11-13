@@ -32,3 +32,67 @@ def boot_epoch():
         except (OSError, ValueError, subprocess.SubprocessError):
             _BOOT_EPOCH = False
     return _BOOT_EPOCH or None
+
+
+# --- boot-failure state (Panic Medic) --------------------------------------------
+# The PMU keeps boot-error counters across resets. iBoot reads them: enough failed
+# boots in a row and the Mac comes up in recoveryOS with third-party kernel
+# extensions off ("Panic Medic Boot"), which stops an unattended campaign until
+# someone is at the keyboard. /usr/libexec/DumpPanic logs the counters and clears
+# them about ten seconds into every boot, so they only build up when a panic
+# lands before that. Both the counters and the NVRAM entries are readable by any
+# user; the per-boot ResetCounter reports macOS writes are capped at 25 and its
+# log lines age out within a day, which is why the driver keeps its own history.
+PMU_COUNTERS = {"IOPMUBootErrorPanicCount": "panic", "IOPMUBootErrorFailCount": "fail",
+                "IOPMUBootErrorStage": "stage"}
+NVRAM_BOOT_VARS = ("panicmedic-timestamps", "panicmedic-auxkc-present",
+                   "ignition-failure-boot", "ignition-failure-reason")
+
+
+def pmu_boot_counters():
+    """{"panic": n, "fail": n, "stage": n} as the PMU has them now, or None when
+    they cannot be read (not this hardware, ioreg failed). Several nodes carry
+    the properties; the largest value of each is what matters."""
+    try:
+        out = subprocess.run(["/usr/sbin/ioreg", "-r", "-k", "IOPMUBootErrorPanicCount",
+                              "-d", "1", "-w0"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = {}
+    for key, value in re.findall(r'"(IOPMUBootError\w+)"\s*=\s*(0x[0-9a-fA-F]+|\d+)', out or ""):
+        name = PMU_COUNTERS.get(key)
+        if name:
+            found[name] = max(found.get(name, 0), int(value, 0))
+    return found if len(found) == len(PMU_COUNTERS) else None
+
+
+def _nvram_text(raw):
+    """An `nvram -p` value as text: %xx escapes decoded, trailing NULs dropped."""
+    out, i = bytearray(), 0
+    while i < len(raw):
+        if raw[i:i + 1] == b"%" and re.match(rb"[0-9a-fA-F]{2}", raw[i + 1:i + 3] or b""):
+            out.append(int(raw[i + 1:i + 3], 16))
+            i += 3
+        else:
+            out.append(raw[i])
+            i += 1
+    return bytes(out).rstrip(b"\0").decode("utf-8", "replace")
+
+
+def nvram_boot_vars():
+    """The NVRAM entries that record a failed boot, as {name: text}; {} when
+    nvram cannot be read. Only the names in NVRAM_BOOT_VARS: the rest of NVRAM
+    is none of a fuzzing log's business."""
+    try:
+        out = subprocess.run(["/usr/sbin/nvram", "-p"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    for line in (out or b"").split(b"\n"):
+        name, tab, value = line.partition(b"\t")
+        if tab and name.decode("utf-8", "replace") in NVRAM_BOOT_VARS:
+            found[name.decode()] = _nvram_text(value)
+    return found

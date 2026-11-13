@@ -39,8 +39,16 @@ fc = _load_campaign()
 # campaign -- wrote campaigns/queue.json there, and sync then published it over
 # the box's own queue. Tests that need these dirs still patch their own.
 _TREE_GUARD = tempfile.TemporaryDirectory()
+# Nor may a test look at this machine's real executors: a cmd_run that found one
+# stuck would capture its stack and ask the box to reboot. Tests of the check
+# itself call the real function, kept here.
+_REAL_EXECUTORS_HOLDING_DEVICE = fc.executors_holding_device
+_REAL_SETTLE_AFTER_BOOT = fc.settle_after_boot
 _TREE_PATCHES = [mock.patch.object(fc, "CAMPAIGN_DIR", Path(_TREE_GUARD.name) / "campaigns"),
-                 mock.patch.object(fc, "RUN_DIR", Path(_TREE_GUARD.name) / "run")]
+                 mock.patch.object(fc, "RUN_DIR", Path(_TREE_GUARD.name) / "run"),
+                 mock.patch.object(fc, "executors_holding_device", lambda grace=0: []),
+                 # ... nor read this machine's boot-failure counters and NVRAM
+                 mock.patch.object(fc, "settle_after_boot", lambda name, d: None)]
 
 
 def setUpModule():
@@ -2414,6 +2422,14 @@ class NewPlanTest(unittest.TestCase):
             fc.cmd_new("c5", [], copy="c4", fresh_boot=False)     # --no-fresh-boot wins over the copy
         self.assertIs(json.loads((self.dir / "campaigns" / "c4" / "campaign.json").read_text())["fresh_boot"], True)
         self.assertIs(json.loads((self.dir / "campaigns" / "c5" / "campaign.json").read_text())["fresh_boot"], False)
+        # A campaign re-created under an old name must not inherit that one's
+        # marker, or its fresh boot is silently skipped.
+        marker = fc.fresh_boot_marker("c6")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"asked": 1, "result": "failed"}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            fc.cmd_new("c6", [], copy="c", fresh_boot=True)
+        self.assertFalse(marker.exists())
         # legacy campaigns are read-only: install refuses, status still reads them
         (self.dir / "campaigns" / "old.json").write_text(json.dumps({"configs": [cfg]}))
         with self.assertRaises(SystemExit):
@@ -2664,6 +2680,291 @@ class PlanLayoutTest(unittest.TestCase):
              mock.patch.object(fc, "ensure_running", lambda *a, **k: started.append(a)):
             fc.cmd_run("camp")
         self.assertEqual(started, [])
+
+
+class DeviceHeldTest(unittest.TestCase):
+    """An executor that outlives its session holds /dev/pishi, and no manager can
+    start until the box reboots. The driver looks before it starts or resumes an
+    item -- before the item's clock is stamped -- and reboots rather than halting.
+
+    Both halts of set1_hooks_30m (12/11) were this: a program wedged during
+    fuzzing, then an executor left behind when an item ended, which cost the
+    next item its whole budget."""
+
+    class _Rebooted(Exception):
+        pass
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _rows(self, *lines):
+        """ps rows as _ps_rows returns them: (pid, stat, command)."""
+        return [(int(l.split(None, 2)[0]), l.split(None, 2)[1], l.split(None, 2)[2]) for l in lines]
+
+    BUILT = str(fc.REPO_ROOT / "bin/darwin_arm64/syz-executor")
+
+    def _held(self, looks, kill=None, grace=3):
+        """The real check against a scripted sequence of ps tables (the last one
+        repeats). Returns (result, pids sent SIGKILL)."""
+        killed = []
+
+        def do_kill(pid, sig):
+            if kill:
+                kill(pid)
+            killed.append(pid)
+
+        seq = list(looks)
+        with mock.patch.object(fc, "_ps_rows", lambda: seq.pop(0) if len(seq) > 1 else seq[0]), \
+             mock.patch.object(fc.os, "kill", do_kill), \
+             mock.patch.object(fc.time, "sleep", lambda n: None), \
+             mock.patch.object(fc, "log", lambda m: None):
+            return _REAL_EXECUTORS_HOLDING_DEVICE(grace=grace), killed
+
+    def test_only_this_trees_executors_are_found(self):
+        rows = self._rows("527 U %s exec" % self.BUILT,
+                          "528 S /tmp/syz-exec-camp.item-1-0/bluetoothd exec",      # renamed staged copy
+                          "529 S /Users/wan/fuzz-eval/syz/bin/darwin_arm64/syz-executor runner 0",
+                          "530 S %s/bin/syz-manager -config x.cfg" % fc.REPO_ROOT,
+                          "531 S /bin/zsh -c tail -f syz-executor.log")
+        self.assertEqual([(p, st) for p, st, _ in fc.our_executors(rows)],
+                         [(527, "U"), (528, "S")])
+
+    def test_a_leftover_is_killed_first_and_a_killed_one_is_no_reason_to_reboot(self):
+        """A stop does not always reap a program's own `exec` child. It is an
+        ordinary process: SIGKILL removes it, and the box must not reboot for it."""
+        alive = self._rows("527 S %s exec" % self.BUILT)
+        held, killed = self._held([alive, []])
+        self.assertEqual((held, killed), ([], [527]))
+
+    def test_an_executor_that_survives_the_kill_and_the_grace_holds_the_device(self):
+        alive = self._rows("527 S %s exec" % self.BUILT)
+        held, killed = self._held([alive])
+        self.assertEqual(([p for p, _, _ in held], killed), ([527], [527]))
+
+    def test_a_wedged_executor_is_not_signalled_but_gets_the_whole_grace(self):
+        wedged = self._rows("527 U %s exec" % self.BUILT)
+        held, killed = self._held([wedged])
+        self.assertEqual(([p for p, _, _ in held], killed), ([527], []))
+        held, _ = self._held([wedged, wedged, []])               # exits on the third look
+        self.assertEqual(held, [])
+
+    def test_a_running_manager_or_tool_owns_its_executors(self):
+        """Their executors are not leftovers -- including a syz-gramcov run from
+        this tree, which the box must never reboot under."""
+        ex = "527 S %s runner 0" % self.BUILT
+        for owner in ("%s/bin/syz-manager -config x.cfg" % fc.REPO_ROOT,
+                      "%s/bin/darwin_arm64/syz-gramcov -config x.cfg" % fc.REPO_ROOT,
+                      "/elsewhere/syz-execprog prog.syz"):
+            held, killed = self._held([self._rows(ex, "9 S %s" % owner)])
+            self.assertEqual((held, killed), ([], []), owner)
+
+    def test_a_ps_that_fails_is_never_a_reason_to_reboot(self):
+        """Fail closed: not seeing the manager must not read as 'no manager'."""
+        self.assertEqual(self._held([None]), ([], []))
+        # ... also when it fails during the grace, with a live executor seen before
+        held, _ = self._held([self._rows("527 U %s exec" % self.BUILT), None])
+        self.assertEqual(held, [])
+
+    def test_another_users_executor_is_left_alone(self):
+        def eperm(pid):
+            raise PermissionError("not yours")
+        held, _ = self._held([self._rows("527 S %s exec" % self.BUILT)], kill=eperm)
+        self.assertEqual(held, [])
+
+    def _run(self, reboot, **limits):
+        """cmd_run on a one-item campaign whose device is held; `reboot` stands in
+        for request_reboot. Returns (state, calls in order)."""
+        s = fc.init_state("camp")
+        d = dict(fc.DEFAULTS, name="camp", items=[{"config": "/a.cfg", "max_hours": 1}], **limits)
+        calls = []
+
+        def session(*args, **kw):
+            calls.append("session %s" % args[0])
+            return 0, ""
+
+        def do_reboot():
+            calls.append("reboot")
+            return reboot()
+
+        def started(*a, **k):
+            calls.append("ensure_running")
+            raise RuntimeError("stop here")      # ends cmd_run instead of supervising
+
+        with mock.patch.object(fc, "STATE_DIR", self.dir), \
+             mock.patch.object(fc, "RUN_DIR", self.dir), \
+             mock.patch.object(fc, "load_def", lambda n: d), \
+             mock.patch.object(fc, "load_state", lambda n: s), \
+             mock.patch.object(fc, "save_state", lambda st: None), \
+             mock.patch.object(fc, "brake_held", lambda n: None), \
+             mock.patch.object(fc, "breaker", lambda *a: None), \
+             mock.patch.object(fc, "reconcile_boot", lambda *a: None), \
+             mock.patch.object(fc, "reconcile_gap", lambda *a, **k: None), \
+             mock.patch.object(fc, "results_commit", lambda *a, **k: None), \
+             mock.patch.object(fc, "log", lambda m: None), \
+             mock.patch.object(fc, "session", session), \
+             mock.patch.object(fc, "request_reboot", do_reboot), \
+             mock.patch.object(fc, "take_requests",
+                               lambda st: calls.append("take_requests") or []), \
+             mock.patch.object(fc, "executors_holding_device",
+                               lambda grace=0: [(527, "U", "syz-executor exec")]), \
+             mock.patch.object(fc, "ensure_running", started):
+            try:
+                fc.cmd_run("camp")
+            except self._Rebooted:
+                calls.append("box went down")
+        return s, calls
+
+    def test_a_held_device_reboots_the_box_before_the_item_starts(self):
+        def reboot():
+            raise self._Rebooted()
+        s, calls = self._run(reboot)
+        # the stack is captured first (it is gone after the reboot), no manager is started
+        # ... and the operator's requests are not read: the reboot would lose them
+        self.assertEqual(calls, ["session diagnose-hang", "reboot", "box went down"])
+        self.assertEqual(s["status"], "running")                 # not halted: it resumes after the boot
+        item = next(iter(s["items"].values()))
+        self.assertEqual(item["status"], "pending")              # the item was not started ...
+        self.assertFalse(s.get("config_started_at"))             # ... nor its clock
+        self.assertEqual(s["device_reboots"], 1)
+        # no item was running: the relaunch must not bill this reboot to the next one
+        self.assertIs(s.get("uncharged_reboot"), True)
+
+    def test_the_relaunch_charges_that_reboot_to_no_item(self):
+        s = fc.init_state("camp")
+        s["status"], s["phase"], s["uncharged_reboot"] = "running", "fuzzing", True
+        d = dict(fc.DEFAULTS, name="camp", items=[{"config": "/a.cfg", "max_hours": 1}])
+        charged = []
+        with mock.patch.object(fc, "STATE_DIR", self.dir), \
+             mock.patch.object(fc, "RUN_DIR", self.dir), \
+             mock.patch.object(fc, "load_def", lambda n: d), \
+             mock.patch.object(fc, "load_state", lambda n: s), \
+             mock.patch.object(fc, "save_state", lambda st: None), \
+             mock.patch.object(fc, "brake_held", lambda n: None), \
+             mock.patch.object(fc, "breaker", lambda *a: "stop here"), \
+             mock.patch.object(fc, "reconcile_boot", lambda *a: None), \
+             mock.patch.object(fc, "reconcile_gap", lambda *a, **k: charged.append(1)), \
+             mock.patch.object(fc, "log", lambda m: None):
+            fc.cmd_run("camp")
+        self.assertEqual(charged, [])
+        self.assertNotIn("uncharged_reboot", s)                  # once only
+
+    def test_a_campaign_can_turn_the_reboot_off(self):
+        """limits.reboot_on_held_device: false -- for a campaign run by hand on a
+        machine someone is working on. The device is not even looked at; a held
+        one then fails the start as it used to."""
+        s, calls = self._run(lambda: self.fail("must not reboot"), reboot_on_held_device=False)
+        self.assertNotIn("reboot", calls)
+        self.assertIn("ensure_running", calls)
+
+    def test_a_held_device_the_box_cannot_reboot_from_halts_and_says_how_to_fix_it(self):
+        s, calls = self._run(lambda: "sudo: a password is required")
+        self.assertEqual(calls, ["session diagnose-hang", "reboot"])
+        self.assertEqual(s["status"], "halted")
+        self.assertEqual(fc.halt_kind(s["halt_reason"]), "device")
+        self.assertIn("password is required", s["halt_reason"])
+        self.assertIn("resume camp", s["halt_reason"])
+        self.assertIn("NOPASSWD: /sbin/shutdown -r now", s["halt_reason"])
+        self.assertEqual(next(iter(s["items"].values()))["status"], "pending")
+        # a device problem is the box's: the box runner stops rather than start the next campaign
+        self.assertEqual(fc.box_next_move("halted", s["halt_reason"])[0], "stop")
+
+
+class BootFailureTest(unittest.TestCase):
+    """The PMU counts failed boots across resets; enough in a row and the Mac
+    comes up in recoveryOS (Panic Medic), where nothing restarts the campaign.
+    macOS clears the count ten seconds into a boot. The driver waits for that
+    before touching the device, halts when boots are failing in a row, and
+    keeps the history macOS itself does not."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.logs = []
+        self._patches = [mock.patch.object(fc, "RUN_DIR", self.dir),
+                         mock.patch.object(fc, "log", self.logs.append),
+                         mock.patch.object(fc, "boot_epoch", lambda: 1000.0),
+                         mock.patch.object(fc, "newest_panic_report", lambda: "panic-x.panic"),
+                         mock.patch.object(fc.bootinfo, "nvram_boot_vars",
+                                           lambda: {"ignition-failure-boot": "local"}),
+                         mock.patch.object(fc.time, "sleep", lambda n: None)]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def _settle(self, readings, **limits):
+        """settle_after_boot against a scripted sequence of counter readings."""
+        seq = list(readings)
+        with mock.patch.object(fc.bootinfo, "pmu_boot_counters",
+                               lambda: seq.pop(0) if len(seq) > 1 else seq[0]):
+            return _REAL_SETTLE_AFTER_BOOT("camp", dict(fc.DEFAULTS, **limits))
+
+    def _history(self):
+        return [json.loads(l) for l in fc.boot_history_path().read_text().splitlines()]
+
+    ZERO = {"panic": 0, "fail": 0, "stage": 0}
+    ONE = {"panic": 1, "fail": 1, "stage": 0}
+    TWO = {"panic": 2, "fail": 2, "stage": 0}
+
+    def test_a_clean_boot_starts_at_once_and_is_recorded(self):
+        self.assertIsNone(self._settle([self.ZERO]))
+        h = self._history()
+        self.assertEqual(len(h), 1)
+        self.assertEqual((h[0]["counters_first"], h[0]["waited"], h[0]["campaign"]),
+                         (self.ZERO, 0, "camp"))
+        self.assertEqual(h[0]["nvram"], {"ignition-failure-boot": "local"})
+        self.assertEqual(h[0]["newest_panic"], "panic-x.panic")
+
+    def test_it_waits_for_macos_to_clear_the_count_before_fuzzing(self):
+        """One failed boot is every panic-reboot: wait for the clear, then go."""
+        self.assertIsNone(self._settle([self.ONE, self.ONE, self.ZERO]))
+        h = self._history()[0]
+        self.assertEqual((h["counters_first"], h["counters_settled"], h["waited"]),
+                         (self.ONE, self.ZERO, 4))
+
+    def test_boots_failing_in_a_row_halt_the_campaign(self):
+        reason = self._settle([self.TWO, self.ZERO])
+        self.assertIn("2 failed boots in a row", reason)
+        self.assertIn("resume camp", reason)
+        self.assertEqual(fc.halt_kind(reason), "boot")
+        # it is the box's problem: the box runner stops, it does not start the next campaign
+        self.assertEqual(fc.box_next_move("halted", reason)[0], "stop")
+        self.assertEqual(self._history()[0]["counters_first"], self.TWO)
+
+    def test_the_halt_can_be_turned_off_and_the_limit_raised(self):
+        self.assertIsNone(self._settle([self.TWO, self.ZERO], boot_fail_limit=0))
+        self.assertIsNone(self._settle([self.TWO, self.ZERO], boot_fail_limit=3))
+
+    def test_a_count_that_never_clears_does_not_wait_forever(self):
+        self.assertIsNone(self._settle([self.ONE], boot_settle_seconds=6))
+        self.assertEqual(self._history()[0]["waited"], 6)
+        self.assertTrue(any("still reads 1 failed boot" in m for m in self.logs))
+
+    def test_unreadable_counters_are_no_reason_to_wait_or_halt(self):
+        """Other hardware, or ioreg failed: nothing to guard on, the boot is still recorded."""
+        self.assertIsNone(self._settle([None]))
+        self.assertIsNone(self._history()[0]["counters_first"])
+
+    def test_one_boot_is_recorded_once_and_the_gap_to_the_previous_one_is_kept(self):
+        self._settle([self.ZERO])
+        self._settle([self.ZERO])                                 # a second campaign, same boot
+        self.assertEqual(len(self._history()), 1)
+        with mock.patch.object(fc, "boot_epoch", lambda: 1090.0): # the next boot, 90s later
+            self._settle([self.ONE, self.ZERO])
+        h = self._history()
+        self.assertEqual(len(h), 2)
+        self.assertEqual(h[1]["since_previous_boot"], 90)
+
+    def test_a_history_that_cannot_be_written_does_not_stop_the_campaign(self):
+        with mock.patch.object(fc, "boot_history_path", lambda: self.dir / "no" / "\0bad"):
+            self.assertIsNone(self._settle([self.ZERO]))
 
 
 class BoxBusyPrecision(unittest.TestCase):

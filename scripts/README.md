@@ -110,6 +110,29 @@ of every script and library in this directory, see [docs/OVERVIEW.md](docs/OVERV
   manager also starts up, triages the corpus and waits on RPC; a measured run
   was 56% execution. For the real figure use `runstats.py show`, which reads
   syz-manager's own counter.
+- **A program stuck in the kernel needs a reboot.** Its executor cannot be
+  killed and holds `/dev/pishi`, so no manager can start. Before starting or
+  resuming an item the driver looks for leftover executors (only when no
+  manager, `syz-gramcov` or `syz-execprog` is running), kills them, and gives
+  them 20 seconds. If one survives, it saves the stack (`<item>/hangs/<time>/`,
+  from `fuzz-session.py diagnose-hang`), reboots, and carries on after the
+  boot, without charging the next item's clock. It needs the same sudoers rule
+  as fresh boot; without it the campaign halts (`HALTED/DEVICE`) and the reason
+  says what to do. To make a campaign halt instead of rebooting -- when you run
+  one by hand on a machine you are working on -- set
+  `"limits": {"reboot_on_held_device": false}` in its `campaign.json`.
+- **Failed boots are counted, and too many send the Mac to Recovery.** The
+  power-management chip counts failed boots across resets; past a threshold
+  the Mac comes up in recoveryOS with third-party kernel extensions off
+  ("Panic Medic Boot"), and nothing restarts the campaign there. macOS clears
+  the count about ten seconds into each boot, so it only builds up when a panic
+  lands before that. At every start the driver waits for the count to read
+  zero (`boot_settle_seconds`, 60) before touching the device, and halts
+  (`HALTED/BOOT`) when a boot begins with `boot_fail_limit` (2) failed boots
+  in a row. Every boot is recorded in `run/boot-history.jsonl` -- counters,
+  the NVRAM entries a failed boot leaves, the newest panic report -- because
+  macOS keeps its own record for a day at most. If the Mac does land in
+  Recovery, that file shows the boots that led there.
 - **Crashes pause fuzzing.** The campaign stands up a triage job, minimizes to a
   reproducer, and quarantine benches the offending syscall so fuzzing can
   continue. See [README-triage.md](README-triage.md).
