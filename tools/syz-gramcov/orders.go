@@ -109,6 +109,12 @@ func (o *orderStats) record(p *prog.Prog, codes []int32, executed []bool) {
 			continue
 		}
 		name := c.Meta.Name
+		// A call on a connection that never opened (or was closed) says nothing
+		// about state on a live one; counting it would credit every earlier
+		// success -- which implies the open worked -- as a setter.
+		if codes[i] == machSendInvalidDest {
+			continue
+		}
 		st := o.all[name]
 		if st == nil {
 			st = &pairStats{}
