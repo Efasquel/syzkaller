@@ -11,6 +11,14 @@ syz_IOConnectCallMethod(port io_connect_t, selector int32, input ptr[in, array[i
 # so grammars can sub-type it (resource io_connect_X_after_N[io_connect_X]) and
 # order calls that need this one to have run first.
 syz_IOConnectCallMethodConn(port io_connect_t, selector int32, input ptr[in, array[int64]], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output ptr[in, array[int64]], outputCnt ptr[inout, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, len[outputStruct, int64]]) io_connect_t
+# Open a service and run one method on the new connection; returns the connection
+# when both succeed. A producer of sub-typed connections that needs no resource
+# (see executor/common_darwin.h).
+iokit_open_req {
+	name	ptr[in, string]
+	type	int32
+}
+syz_IOServiceOpenCall(req ptr[in, iokit_open_req], selector int32, input ptr[in, array[int64]], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output ptr[in, array[int64]], outputCnt ptr[inout, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, len[outputStruct, int64]]) io_connect_t
 syz_IOConnectCallAsyncMethod(port io_connect_t, selector int32, input ptr[in, array[int64]], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output ptr[in, array[int64]], outputCnt ptr[inout, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, len[outputStruct, int64]])
 
 syz_IOConnectTrap0(port io_connect_t, index int32)

@@ -151,6 +151,41 @@ static long __attribute__((unused)) syz_IOConnectCallMethodConn(volatile long ar
 	return arg0;
 }
 
+// syz_IOServiceOpenCall: open a service and run one method on the new connection;
+// returns the connection when both succeed (closing it otherwise). It produces a
+// sub-typed connection (io_connect_X_after_N) from nothing: syzkaller does not
+// create a resource while creating another, so a producer that itself needs an
+// open connection (syz_IOConnectCallMethodConn) often gets a dead one when a
+// program is generated from scratch. The service name and type come in a struct
+// so the call fits the executor's 10 arguments:
+//   struct { const char* name; uint32 type; }
+struct syz_iokit_open_req {
+	const char* name;
+	uint32 type;
+};
+
+static long __attribute__((unused)) syz_IOServiceOpenCall(volatile long req, volatile long arg1, volatile long arg2, volatile long arg3,
+							  volatile long arg4, volatile long arg5, volatile long arg6, volatile long arg7, volatile long arg8,
+							  volatile long arg9)
+{
+	const struct syz_iokit_open_req* r = (const struct syz_iokit_open_req*)req;
+	if (r == NULL || r->name == NULL)
+		return -1;
+	io_connect_t conn = MACH_PORT_NULL;
+	long kr = syz_IOServiceOpen((long)r->name, r->type, (long)&conn);
+	if (kr != 0 || conn == MACH_PORT_NULL) {
+		errno = kr ? kr : ENOENT;
+		return -1;
+	}
+	if (syz_IOConnectCallMethod(conn, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) != 0) {
+		int e = errno;
+		IOServiceClose(conn);
+		errno = e;
+		return -1;
+	}
+	return conn;
+}
+
 static long __attribute__((unused)) syz_IOConnectCallAsyncMethod(volatile long arg0, volatile long arg1, volatile long arg2, volatile long arg3,
 								 volatile long arg4, volatile long arg5, volatile long arg6, volatile long arg7, volatile long arg8,
 								 volatile long arg9)
