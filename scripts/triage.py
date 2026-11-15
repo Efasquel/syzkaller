@@ -667,6 +667,47 @@ def keep_conn_culprit(st, culprit):
            if st.get("call_lead") else ""))
 
 
+# The calls MINIMIZE_CALLS can drop: the ones that drive an open user client.
+# Keep in step with isConnectCall in tools/syz-ring-repro/static.go.
+CONNECT_CALL_PREFIXES = ("syz_IOConnectCallMethod", "syz_IOConnectCallAsyncMethod",
+                         "syz_IOConnectTrap")
+
+
+def has_connect_calls(prog):
+    """True when the program at `prog` has a method or trap call. An unreadable
+    program counts as having some, so the stage runs and reports the real error."""
+    try:
+        lines = Path(prog).read_text().splitlines()
+    except OSError:
+        return True
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # "r0 = name(...)" or "name(...)": the call name is what precedes "(".
+        name = line.split("(", 1)[0].split("=")[-1].strip()
+        if name.startswith(CONNECT_CALL_PREFIXES):
+            return True
+    return False
+
+
+def finish_without_calls(st):
+    """The connection culprit is opens and closes only, so there is no call for
+    MINIMIZE_CALLS to drop: it is already minimal. Finish on it.
+
+    syz-ring-repro refuses such a program ("no method or trap calls to
+    minimize") with the same exit code as an interrupted run, so running the
+    stage would be retried boot after boot until the campaign gives up on the
+    job as stuck."""
+    st["final_culprit"] = st["conn_culprit"]
+    st["calls_reduced"] = False
+    st["stage"] = "DONE"
+    save_job(st)
+    log("MINIMIZE_CALLS: the connection culprit %s has no method or trap calls; "
+        "nothing to reduce, so it is the reproducer as it stands"
+        % st["conn_culprit"])
+
+
 def run_replay(st):
     """Replay the ring buffer as it was fuzzed, slot by slot, on device.
 
@@ -1005,6 +1046,9 @@ def advance(st):
         run_minimize(st, "MINIMIZE_CONN", "-minimize-conn",
                      "merged", "conn_culprit", "conn_state.json")
     elif stage == "MINIMIZE_CALLS":
+        if not has_connect_calls(st["conn_culprit"]):
+            finish_without_calls(st)
+            return
         run_minimize(st, "MINIMIZE_CALLS", "-minimize-calls",
                      "conn_culprit", "final_culprit", "call_state.json")
     elif stage == REPLAY:

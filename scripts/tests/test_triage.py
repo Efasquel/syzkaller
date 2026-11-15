@@ -377,7 +377,8 @@ class OutcomeTest(JobFixture, unittest.TestCase):
 
     def test_call_search_failing_keeps_the_verified_connection_culprit(self):
         conn = self.jdir / "conn_culprit.syz"
-        conn.write_text("conn\n")
+        conn.write_text("syz_IOServiceOpen$x(0x0, 0x0, &(0x7f0000000000)=<r0=>0x0)\n"
+                        "syz_IOConnectCallMethod$x_0(r0, 0x0)\n")
         self.st.update(stage="MINIMIZE_CALLS", conn_culprit=str(conn))
         triage.save_job(self.st)
         st, _ = self.play(self.checkpoint(
@@ -387,6 +388,37 @@ class OutcomeTest(JobFixture, unittest.TestCase):
         self.assertIs(st["calls_reduced"], False)
         self.assertTrue(Path(st["call_lead"]).exists())
         self.assertEqual(triage.result_path(st), str(conn))
+
+    def test_culprit_with_no_calls_to_reduce_is_done_without_running(self):
+        # An open/close race: the connection culprit has no method or trap call.
+        # syz-ring-repro rejects it with exit 1, which reads as "interrupted,
+        # resume" -- so the stage must not be run at all.
+        conn = self.jdir / "conn_culprit.syz"
+        conn.write_text(
+            "syz_IOServiceOpen$kf_X_t0(&(0x7f0000000200), 0x0, "
+            "&(0x7f0000000240)=<r0=>0x0) (async, rerun: 32)\n"
+            "syz_IOServiceClose(r0) (async)\n")
+        self.st.update(stage="MINIMIZE_CALLS", conn_culprit=str(conn))
+        triage.save_job(self.st)
+        st, fake = self.play(self.checkpoint("call_state.json"), rc=1)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(st["stage"], "DONE")
+        self.assertEqual(st["final_culprit"], str(conn))
+        self.assertIs(st["calls_reduced"], False)
+        self.assertEqual(triage.result_path(st), str(conn))
+
+    def test_has_connect_calls(self):
+        prog = self.jdir / "p.syz"
+        for text, want in (
+                ("syz_IOServiceOpen$a(0x0)\nsyz_IOServiceClose(r0)\n", False),
+                ("# syz_IOConnectCallMethod$a(r0)\n", False),
+                ("syz_IOConnectCallMethod$a(r0, 0x1)\n", True),
+                ("syz_IOConnectCallAsyncMethod$a(r0, 0x1)\n", True),
+                ("syz_IOConnectTrap$a(r0, 0x1)\n", True),
+                ("r1 = syz_IOConnectTrap$a(r0, 0x1)\n", True)):
+            prog.write_text(text)
+            self.assertIs(triage.has_connect_calls(prog), want, text)
+        self.assertTrue(triage.has_connect_calls(self.jdir / "missing.syz"))
 
     def replay(self, **result):
         self.st["stage"] = triage.REPLAY
