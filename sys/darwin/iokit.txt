@@ -19,6 +19,9 @@ iokit_open_req {
 	type	int32
 }
 syz_IOServiceOpenCall(req ptr[in, iokit_open_req], selector int32, input ptr[in, array[int64]], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output ptr[in, array[int64]], outputCnt ptr[inout, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, len[outputStruct, int64]]) io_connect_t
+# Open the newest service matching a class name; the first argument (the producer's
+# connection) only orders the call after the call that creates the service.
+syz_IOServiceOpenNewest(dep io_connect_t, name ptr[in, string], typ int32, port ptr[out, io_connect_t])
 syz_IOConnectCallAsyncMethod(port io_connect_t, selector int32, input ptr[in, array[int64]], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output ptr[in, array[int64]], outputCnt ptr[inout, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, len[outputStruct, int64]])
 
 syz_IOConnectTrap0(port io_connect_t, index int32)

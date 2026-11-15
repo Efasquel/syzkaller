@@ -186,6 +186,52 @@ static long __attribute__((unused)) syz_IOServiceOpenCall(volatile long req, vol
 	return conn;
 }
 
+// syz_IOServiceOpenNewest: open the most recently registered service matching a
+// class name. A call that creates a service (IOHIDResourceDeviceUserClient's
+// createDevice, a virtual keyboard posted by IOHIDSystem) makes a new instance;
+// IOServiceGetMatchingService would return the first one, often a pre-existing
+// device. The first argument is the producer's (sub-typed) connection: unused here,
+// it makes syzkaller run the producer first. One attempt, no waiting: the services
+// these producers publish are registered by the time the call returns (and a wait
+// costs every program whose producer failed).
+static long __attribute__((unused)) syz_IOServiceOpenNewest(volatile long dep, volatile long name, volatile int typ, volatile long port)
+{
+	const char* service_name = (const char*)name;
+	io_connect_t* port_ptr = (io_connect_t*)port;
+	(void)dep;
+	if (service_name == NULL || port_ptr == NULL)
+		return -1;
+	io_iterator_t it = MACH_PORT_NULL;
+	if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(service_name), &it) != KERN_SUCCESS)
+		return -1;
+	io_service_t best = MACH_PORT_NULL, s;
+	uint64_t best_id = 0;
+	while ((s = IOIteratorNext(it)) != MACH_PORT_NULL) {
+		uint64_t id = 0;
+		IORegistryEntryGetRegistryEntryID(s, &id);
+		if (best == MACH_PORT_NULL || id > best_id) {
+			if (best != MACH_PORT_NULL)
+				IOObjectRelease(best);
+			best = s;
+			best_id = id;
+		} else {
+			IOObjectRelease(s);
+		}
+	}
+	IOObjectRelease(it);
+	if (best == MACH_PORT_NULL) {
+		errno = ENOENT;
+		return -1;
+	}
+	kern_return_t kr = IOServiceOpen(best, mach_task_self(), typ, port_ptr);
+	IOObjectRelease(best);
+	if (kr != kIOReturnSuccess) {
+		errno = kr;
+		return -1;
+	}
+	return 0;
+}
+
 static long __attribute__((unused)) syz_IOConnectCallAsyncMethod(volatile long arg0, volatile long arg1, volatile long arg2, volatile long arg3,
 								 volatile long arg4, volatile long arg5, volatile long arg6, volatile long arg7, volatile long arg8,
 								 volatile long arg9)
