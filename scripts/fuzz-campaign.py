@@ -193,8 +193,12 @@ DEFAULTS = {
     # One `syz-executor exec` process per program, so a healthy one lives
     # milliseconds. Alive this long means a syscall that never returned -- a
     # direct hang signal, rather than waiting hang_after_seconds to infer one
-    # from a stalled counter. Generous, so a legitimately slow program is safe.
-    "exec_stuck_seconds": 600,
+    # from a stalled counter. 5 min: healthy programs run at tens per second on
+    # the slowest target (a VM), so this is still far above a slow program.
+    "exec_stuck_seconds": 300,
+    # How often that check runs while fuzzing (one `ps`, cheap), independently
+    # of poll_seconds. Worst-case detection: exec_stuck + stuck_check seconds.
+    "stuck_check_seconds": 30,
     # An executor that survives SIGKILL holds /dev/pishi until the box reboots.
     # The driver reboots for it (free_device_by_reboot), as triage does after a
     # hung probe. Set false in a campaign's limits to halt instead -- e.g. when
@@ -2517,6 +2521,7 @@ def supervise(s, d, sid, budget):
     fuzzing = False
     last_et = s.get("last_exec_total")
     last_progress = time.time()
+    last_inspect = 0.0
     while True:
         # A stop request must not wait on the progress poll. Those are two very
         # different costs: inspect() talks to the manager over HTTP and is
@@ -2534,7 +2539,13 @@ def supervise(s, d, sid, budget):
         # it should be noticed in seconds, not at the next 10-minute poll.
         step = poll if fuzzing else min(poll, d.get("startup_poll_seconds",
                                                     DEFAULTS["startup_poll_seconds"]))
-        stop = wait_for_stop(s, d, min(step, max(1, budget - budget_spent(s, d))))
+        # The stuck-exec check is one `ps`, so it runs between polls: at the
+        # poll's pace a program wedged in the kernel went unseen for up to
+        # poll_seconds + exec_stuck_seconds (16 min on a VM, 2026-11-19).
+        chunk = step
+        if fuzzing:
+            chunk = min(step, d.get("stuck_check_seconds", DEFAULTS["stuck_check_seconds"]))
+        stop = wait_for_stop(s, d, min(chunk, max(1, budget - budget_spent(s, d))))
         if stop == "halted":
             # The halt lives in the FILE; without copying it here the loop's
             # next save_state wrote "running" back over it and the next boot
@@ -2549,10 +2560,20 @@ def supervise(s, d, sid, budget):
         if stop == "request":
             return "request"
 
+        if fuzzing and time.time() - last_inspect < step and budget_spent(s, d) < budget:
+            stuck = stuck_executor_seconds(d, sid)
+            if stuck:
+                log("hang: syz-executor has been in one exec for %ds (limit %ds) -- "
+                    "a program is wedged in the kernel"
+                    % (round(stuck), d.get("exec_stuck_seconds", DEFAULTS["exec_stuck_seconds"])))
+                return "hang"
+            continue
+
         s.update(load_state(s["name"]))
 
         info = inspect(sid)
         now = time.time()
+        last_inspect = now
         if not info.get("found") or not info.get("pid_alive"):
             if info.get("panic_evidence"):
                 return "crash"

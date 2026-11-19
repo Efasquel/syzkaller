@@ -4084,3 +4084,50 @@ class MigrateTest(unittest.TestCase):
         with mock.patch.object(fc, "running_processes", lambda p: [(1, "fuzz-campaign.py run x")]), \
              self.assertRaises(SystemExit):
             fc.cmd_migrate()
+
+
+class StuckExecBetweenPollsTest(unittest.TestCase):
+    """A wedged exec used to be seen only at a manager poll (10 min), so on a VM
+    one sat 16 minutes before the 600 s limit fired. The ps check now runs
+    every stuck_check_seconds while fuzzing, without waiting for the poll."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_stuck_exec_is_a_hang_before_the_next_poll(self):
+        s = fc.init_state("camp")
+        s.update({"session_id": "sid", "current_config": "/x.cfg"})
+        d = dict(fc.DEFAULTS, hang_after_seconds=10 ** 6, poll_seconds=10 ** 6,
+                 stuck_check_seconds=0.01, stop_check_seconds=0.01,
+                 startup_poll_seconds=0.01, name="camp")
+        info = {"found": True, "pid_alive": True, "exec_total": 100,
+                "run_started_epoch": time.time(), "fuzz_started_epoch": time.time()}
+        calls = {"inspect": 0, "ps": 0}
+
+        def fake_inspect(sid):
+            calls["inspect"] += 1
+            return info
+
+        def fake_stuck(dd, sid=None):
+            calls["ps"] += 1
+            return 130 if calls["ps"] >= 3 else None
+
+        with mock.patch.object(fc, "STATE_DIR", self.dir), \
+             mock.patch.object(fc, "load_state", lambda n: s), \
+             mock.patch.object(fc, "save_state", lambda st: None), \
+             mock.patch.object(fc, "brake_held", lambda n: None), \
+             mock.patch.object(fc, "inspect", fake_inspect), \
+             mock.patch.object(fc, "breaker", lambda *a: None), \
+             mock.patch.object(fc, "quarantine_rotate_due", lambda st: False), \
+             mock.patch.object(fc, "stuck_executor_seconds", fake_stuck), \
+             mock.patch.object(fc, "session", lambda *a, **k: (0, "")):
+            self.assertEqual(fc.supervise(s, d, "sid", budget=10 ** 9), "hang")
+        self.assertEqual(calls["inspect"], 1)   # caught between polls, not at one
+
+    def test_defaults_catch_a_wedge_within_six_minutes(self):
+        self.assertLessEqual(fc.DEFAULTS["exec_stuck_seconds"]
+                             + fc.DEFAULTS["stuck_check_seconds"], 360)
