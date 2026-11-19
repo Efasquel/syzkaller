@@ -238,6 +238,13 @@ type ddState struct {
 	// and it is the best evidence there is for that other bug. minimize saves its
 	// program as other_<sig>.syz so the caller can triage it on its own.
 	OtherCrashes []otherCrash `json:"other_crashes,omitempty"`
+	// TargetHang marks a checkpoint written by a -target_hang search, where a
+	// memo true means "this subset HUNG", not "this subset panicked", and a
+	// reboot found pending means a panic, i.e. NOT a reproduction (hang.go). The
+	// two kinds of memo answer different questions, so a checkpoint is never
+	// reused across modes. omitempty: a crash-mode checkpoint is byte-for-byte
+	// what it was before the mode existed.
+	TargetHang bool `json:"target_hang,omitempty"`
 }
 
 // otherCrash is one subset that panicked the box with a bug other than the
@@ -353,12 +360,16 @@ func loadDdState(path string, nUnits int, hash, kind string, gates ...*crashGate
 	if len(gates) > 0 {
 		gate = gates[0]
 	}
-	fresh := &ddState{Kind: kind, NUnits: nUnits, ProgHash: hash, Memo: map[string]bool{}}
+	fresh := &ddState{Kind: kind, NUnits: nUnits, ProgHash: hash, Memo: map[string]bool{},
+		TargetHang: *flagTargetHang}
 	s := readDdState(path)
 	// A recorded kind that disagrees with a caller-asserted kind is a mismatch;
 	// an empty caller kind (emit) accepts whatever was recorded.
 	kindClash := s != nil && kind != "" && s.Kind != "" && s.Kind != kind
-	if s == nil || s.NUnits != nUnits || s.ProgHash != hash || kindClash {
+	// So is a checkpoint from the other target mode: its positives are hangs
+	// where this run wants panics, or the reverse. Emit (kind "") reads either.
+	modeClash := s != nil && kind != "" && s.TargetHang != *flagTargetHang
+	if s == nil || s.NUnits != nUnits || s.ProgHash != hash || kindClash || modeClash {
 		if s != nil {
 			// The state path is derived from the program's directory, so pointing
 			// a stage at a second program in the same directory lands on this
@@ -409,6 +420,10 @@ func (s *ddState) recoverVerify(key string, at float64, nConns int, gate *crashG
 			"— verification is inconclusive, not a pass", key)
 		return
 	}
+	if s.TargetHang {
+		s.recoverHangVerify(key, at, gate)
+		return
+	}
 	if v, other := gate.verdict(at); v == gateOther {
 		s.noteOther(key, other, at)
 		if !slices.Contains(s.VerifyFailed, key) {
@@ -447,6 +462,10 @@ func (s *ddState) recoverAttempt(key string, at float64, nConns int, gate *crash
 		// again rather than recorded as a verdict we never actually observed.
 		log.Logf(0, "interrupted while testing %s but the box never rebooted "+
 			"— not counting it as a repro; it will be re-probed", key)
+		return
+	}
+	if s.TargetHang {
+		s.recoverHangAttempt(key, at, gate)
 		return
 	}
 	if v, other := gate.verdict(at); v == gateOther {
