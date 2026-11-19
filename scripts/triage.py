@@ -84,9 +84,9 @@ NO_CULPRIT_KINDS = ("no-repro", "ring-only", "ring-unverified", "ring-other")
 MAX_HANGS = 3
 
 # A --target-hang job reboots on every positive (each subset that hangs), so its
-# cost is counted in reboots, not hangs. A typical program costs 2-4: one per
+# cost is counted in reboots, not hangs. A typical program costs 3-4: one per
 # stage to find the culprit by enumeration (search.go) and one per stage to
-# verify it hangs alone. 12 leaves room for a ddmin fallback and a couple of
+# verify it hangs alone (a one-connection program has no connection search). 12 leaves room for a ddmin fallback and a couple of
 # panics from other bugs, and still bounds a job that keeps finding hangs
 # without converging to roughly an hour of reboots. Past it the job ends STUCK
 # ("hang-budget") with the smallest program seen to hang.

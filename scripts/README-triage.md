@@ -52,6 +52,24 @@ and never recorded as "no crash". A probe that hangs is saved as `hang.syz`; tri
 captures the wedged executor's stack and (with `run --reboot-on-hang`, as the
 campaign runs it) reboots. The third hang in a job ends it (`STUCK`, kind `hang`).
 
+### Minimizing a hang (`--target-hang`)
+
+A job made with `triage.py new ... --target-hang` (instead of `--target-sig`)
+minimizes toward a **hang**: the same stages, with `syz-ring-repro -target_hang`
+counting a probe that does not return within `-prog_timeout` (20 s) as
+reproducing, one that returns as not, and one that panics as a different bug. A
+hang is then progress, not an obstacle: the subset is checkpointed as a positive,
+the stack captured, the box rebooted, and the search continues past it on the next
+boot (never retried, never counted toward the three hangs above). The culprit is
+verified by hanging alone, one more reboot. Nothing hanging at all ends `STUCK`
+`no-repro` (no ring replay). The job is bounded by reboots, not hangs: after
+`HANG_MAX_REBOOTS` (12) it ends `STUCK` `hang-budget` with the smallest program it
+saw hang (`hangs/<n>.syz`). A typical program costs 3-4 reboots: per stage, one to
+find the culprit (enumeration's only positive is the answer) and one to verify it;
+a one-connection program has no connection search, only its verification. The
+campaign starts these jobs itself for a program that wedges the executor while
+fuzzing (see `README.md`).
+
 Each `-minimize-*` stage tests subsets on the device. A subset that reproduces
 **panics the box and reboots it**, killing the driver; the stage checkpoints to
 `conn_state.json` / `call_state.json` first, so on the next boot it resumes
@@ -308,6 +326,7 @@ Under `triage/<name>/`:
 | `call_lead.syz` | the call stage's unverified candidate, when only the connection culprit verified |
 | `replay_state.json` / `ring/` / `ring.syz` | the ring replay's checkpoint; the preserved ring when it crashed, and its concatenation (for naming syscalls only) |
 | `hang.syz` / `hang_culprit.syz` / `hangs/<n>/` | the last program that hung; the one kept when the job ended on hangs; the stacks `diagnose-hang` captured |
+| `hangs/<n>.syz` | `--target-hang` jobs: each program that hung (the smallest is the `hang-budget` result) |
 | `syscalls.json` | list of syscall names to disable, from the culprit (`-emit-json`) |
 | `signatures.json` | dedup ledger: one entry per distinct panic signature |
 | `reports/` | archived panic reports |

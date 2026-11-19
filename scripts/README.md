@@ -121,6 +121,15 @@ of every script and library in this directory, see [docs/OVERVIEW.md](docs/OVERV
   says what to do. To make a campaign halt instead of rebooting -- when you run
   one by hand on a machine you are working on -- set
   `"limits": {"reboot_on_held_device": false}` in its `campaign.json`.
+- **A program that wedges the executor while fuzzing is minimized, not just
+  benched.** The campaign reads the program from `ring_buffer/executing`,
+  starts a hang triage on it alone (`triage.py --target-hang`, see
+  `README-triage.md`), reboots to free the device, and benches only the call(s)
+  that hang, under `hang:<sha1 of the program>`: in `create; set_value(9);
+  create` that is `set_value(9)`, not `create`. It costs 3-4 reboots for a
+  typical program (at most 12), plus the one that frees the device. Each program is triaged once, each item at most `max_hang_triages`
+  (3) times; past that, or when triage finds no culprit, the whole program is
+  benched as an unverified lead (`bench_hung_programs`), as before.
 - **Failed boots are counted, and too many send the Mac to Recovery.** The
   power-management chip counts failed boots across resets; past a threshold
   the Mac comes up in recoveryOS with third-party kernel extensions off

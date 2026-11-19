@@ -676,6 +676,12 @@ failure, and re-running will not improve it. The job's `stuck_kind` says which:
 | `ring-unverified` / `ring-other` | the ring crashed once only (kept as `ring/` too) / panicked with a different bug | benches nothing; *exhausted* |
 | `hang` | the job hung 3 times (each hang costs a reboot) | benches the hung program under its own quarantine key `hang:<job>` (`hang:t1`); the target is *exhausted* |
 
+A **hang triage** (a program that wedged the executor while fuzzing, `--target-hang`)
+ends differently: `DONE` benches the minimized culprit under `hang:<hash>` as a
+*verified* culprit (one selector disabled, several rotating); `unverified` and
+`hang-budget` (12 reboots spent) bench the smallest program seen to hang as a lead;
+`no-repro` benches the whole program as a lead, as a hang did before hang triage.
+
 When the connection culprit was verified but the call stage cannot reduce it, the job
 still ends `DONE`, with the connection culprit as the reproducer.
 

@@ -205,7 +205,7 @@ DEFAULTS = {
     # Before benching it, minimize the hung program to the call(s) that hang
     # (triage.py --target-hang, see handle_hang_outcome), so a hang in
     # `create; set_value(9); create` disables set_value(9), not create. Each
-    # hang triage costs reboots (2-4 typically, triage.HANG_MAX_REBOOTS at
+    # hang triage costs reboots (3-4 typically, triage.HANG_MAX_REBOOTS at
     # most), so at most this many per item; past it, and whenever triage cannot
     # produce a culprit, the whole program is benched as an UNVERIFIED lead
     # (bench_hung_programs) as before. 0 turns hang triage off.
