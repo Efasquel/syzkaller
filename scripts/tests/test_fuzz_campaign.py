@@ -4131,3 +4131,58 @@ class StuckExecBetweenPollsTest(unittest.TestCase):
     def test_defaults_catch_a_wedge_within_six_minutes(self):
         self.assertLessEqual(fc.DEFAULTS["exec_stuck_seconds"]
                              + fc.DEFAULTS["stuck_check_seconds"], 360)
+
+
+class HungProgramTest(unittest.TestCase):
+    """A hang names its program through ring_buffer/executing: the runner sends
+    programs ahead, so the newest slot is usually not the one that hung."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        ring = self.dir / "ring_buffer"
+        ring.mkdir()
+        for slot, (n, body) in enumerate([(41, "a()\n"), (42, "hung()\n"), (43, "queued()\n")]):
+            (ring / ("slot_%04d.syz" % slot)).write_text("id=%d\n%s" % (n, body))
+        self.ring = ring
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_the_executing_id_wins_over_the_newest_slot(self):
+        (self.ring / "executing").write_text("id=42\n")
+        out = fc.hung_ring_program(self.dir, self.dir / "out" / "h.syz")
+        self.assertEqual(Path(out).read_text(), "hung()\n")
+
+    def test_no_marker_names_nothing(self):
+        self.assertIsNone(fc.hung_ring_program(self.dir, self.dir / "h.syz"))
+
+    def test_a_marker_whose_slot_was_overwritten_names_nothing(self):
+        (self.ring / "executing").write_text("id=7\n")
+        self.assertIsNone(fc.hung_ring_program(self.dir, self.dir / "h.syz"))
+
+    def test_bench_uses_the_hung_program_under_a_hash_key(self):
+        (self.ring / "executing").write_text("id=42\n")
+        s = fc.init_state("camp")
+        s.update({"current_config": str(self.dir / "x.cfg"),
+                  "incidents": [{"kind": "hang"}]})
+        seen = {}
+
+        def fake_bench(st, cfg, key, program, why):
+            seen.update(cfg=cfg, key=key, text=Path(program).read_text())
+            return True
+
+        with mock.patch.object(fc, "effective_item_dir", lambda cfg: self.dir / "item"), \
+             mock.patch.object(fc, "bench_lead_program", fake_bench):
+            key = fc.bench_hung_program(s, dict(fc.DEFAULTS), {"workdir": str(self.dir)})
+        self.assertTrue(key.startswith("hang:"))
+        self.assertEqual(seen["key"], key)
+        self.assertEqual(seen["text"], "hung()\n")
+
+    def test_nothing_is_benched_without_a_named_program(self):
+        s = fc.init_state("camp")
+        s.update({"current_config": str(self.dir / "x.cfg")})
+        with mock.patch.object(fc, "effective_item_dir", lambda cfg: self.dir / "item"), \
+             mock.patch.object(fc, "bench_lead_program",
+                               lambda *a: self.fail("benched with no program")):
+            self.assertIsNone(fc.bench_hung_program(s, dict(fc.DEFAULTS), {"workdir": str(self.dir)}))

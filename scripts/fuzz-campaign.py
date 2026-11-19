@@ -199,6 +199,9 @@ DEFAULTS = {
     # How often that check runs while fuzzing (one `ps`, cheap), independently
     # of poll_seconds. Worst-case detection: exec_stuck + stuck_check seconds.
     "stuck_check_seconds": 30,
+    # Bench the program that wedged the executor (an UNVERIFIED lead, see
+    # bench_hung_program) so one hang does not recur all run long.
+    "bench_hung_programs": True,
     # An executor that survives SIGKILL holds /dev/pishi until the box reboots.
     # The driver reboots for it (free_device_by_reboot), as triage does after a
     # hung probe. Set false in a campaign's limits to halt instead -- e.g. when
@@ -1800,6 +1803,63 @@ def bench_hang(s, job, cfg, program):
                        "hung %d times in triage" % tri.MAX_HANGS)
 
 
+def hung_ring_program(workdir, dst):
+    """Copy the program the executor was running when it hung to dst, without its
+    id header. Returns dst, or None.
+
+    Not the newest slot: the runner sends 2*procs programs ahead, so the newest
+    slot is usually queued behind the one that never returned. The manager
+    records the id the executor reports starting in ring_buffer/executing, and
+    that names it."""
+    ring = Path(workdir) / "ring_buffer"
+    try:
+        head = (ring / "executing").read_text().strip()
+        want = int(head[3:]) if head.startswith("id=") else None
+    except (OSError, ValueError):
+        return None
+    if want is None:
+        return None
+    for p in ring.glob("slot_*.syz"):
+        try:
+            head, _, body = p.read_text().partition("\n")
+        except OSError:
+            continue
+        if head == "id=%d" % want:
+            dst = Path(dst)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(body)
+            return str(dst)
+    return None
+
+
+def bench_hung_program(s, d, info):
+    """A program wedged the executor during fuzzing: bench its selectors as an
+    UNVERIFIED lead, so the same hang does not cost a reboot again and again.
+    Crashes reach triage; a hang cannot yet (triage minimizes towards a panic
+    signature, and a hung probe is not a reproduction), so this is the stopgap.
+    One selector is disabled outright, several become a SOFT rotating group.
+    The key is the program's hash, so the same program hanging again adds to one
+    record. Returns the key, or None when nothing was benched."""
+    cfg = s.get("current_config")
+    workdir = info.get("workdir")
+    if not (cfg and workdir):
+        log("hang: no config or workdir; nothing benched")
+        return None
+    idir = effective_item_dir(cfg) or Path(workdir)
+    n = sum(1 for i in s.get("incidents") or [] if i.get("kind") == "hang")
+    prog = hung_ring_program(workdir, Path(idir) / "hangs" / ("hang-%d.syz" % n))
+    if not prog:
+        log("hang: the ring does not name the executing program (no "
+            "ring_buffer/executing, or its slot was overwritten); nothing benched")
+        return None
+    import hashlib
+    key = "hang:%s" % hashlib.sha1(Path(prog).read_bytes()).hexdigest()[:12]
+    log("hang: the executing program was %s" % prog)
+    if bench_lead_program(s, cfg, key, prog, "wedged the executor during fuzzing"):
+        return key
+    return None
+
+
 def newest_ring_program(workdir, dst):
     """Copy the newest program in workdir's ring buffer to dst, without its id
     header. The program running when the box panicked, as far as the ring knows.
@@ -3056,6 +3116,12 @@ def cmd_run(name):
         # recurrence that needs confirming, or an escape, is triaged; a tolerated
         # recurrence is handled in place. See quarantine_decide.
         triaging = outcome == "crash" and handle_crash(s, d, info)
+        if outcome == "hang" and d.get("bench_hung_programs",
+                                       DEFAULTS["bench_hung_programs"]):
+            key = bench_hung_program(s, d, info)
+            inc = s["incidents"][-1] if s.get("incidents") else {}
+            if inc.get("kind") == "hang":
+                inc["decision"] = "benched lead %s" % key if key else "not benched"
         announce_incident(s)
         record_bug_line(s)
         save_state(s)
