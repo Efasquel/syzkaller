@@ -1,6 +1,7 @@
 // Adapted from SyzGenPlusPlus
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
+#include <string.h>
 #include <mach/mach.h>
 
 struct async_reference {
@@ -8,6 +9,52 @@ struct async_reference {
 	void (*fptr)(void);
 	uint64 something;
 };
+
+// A service that was attached but never registered (IOAVBFamily's IOAVBNub, made by
+// a driver that publishes it only once hardware shows up) is not matched by
+// IOServiceMatching, yet IOServiceOpen on it works. Fall back to a walk of the
+// service plane; the walk is slow, so its result (found or not) is cached per name.
+#define SYZ_UNREG_CACHE 16
+static struct {
+	char name[64];
+	io_service_t svc;
+} syz_unreg_cache[SYZ_UNREG_CACHE];
+
+static io_service_t syz_service_by_walk(const char* service_name)
+{
+	int i, free_slot = -1;
+	for (i = 0; i < SYZ_UNREG_CACHE; i++) {
+		if (syz_unreg_cache[i].name[0] == 0) {
+			if (free_slot < 0)
+				free_slot = i;
+			continue;
+		}
+		if (strncmp(syz_unreg_cache[i].name, service_name, sizeof(syz_unreg_cache[i].name)) == 0) {
+			if (syz_unreg_cache[i].svc)
+				IOObjectRetain(syz_unreg_cache[i].svc);
+			return syz_unreg_cache[i].svc;
+		}
+	}
+	io_iterator_t it = MACH_PORT_NULL;
+	io_service_t found = MACH_PORT_NULL, o;
+	if (IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &it) == KERN_SUCCESS) {
+		while ((o = IOIteratorNext(it)) != MACH_PORT_NULL) {
+			if (IOObjectConformsTo(o, service_name)) {
+				found = o;
+				break;
+			}
+			IOObjectRelease(o);
+		}
+		IOObjectRelease(it);
+	}
+	if (free_slot >= 0 && strlen(service_name) < sizeof(syz_unreg_cache[0].name)) {
+		strcpy(syz_unreg_cache[free_slot].name, service_name);
+		syz_unreg_cache[free_slot].svc = found;
+		if (found)
+			IOObjectRetain(found);
+	}
+	return found;
+}
 
 static long __attribute__((unused)) syz_IOServiceOpen(volatile long name, volatile int typ, volatile long port)
 {
@@ -18,6 +65,8 @@ static long __attribute__((unused)) syz_IOServiceOpen(volatile long name, volati
 
 	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
 							   IOServiceMatching(service_name));
+	if (!service)
+		service = syz_service_by_walk(service_name);
 	if (!service) {
 		return -1;
 	}
