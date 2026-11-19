@@ -302,7 +302,7 @@ def lead_due(state, count):
     return count >= _p(state, "tolerate_budget")
 
 
-def bench_lead(state, sig, seq, source, now=None):
+def bench_lead(state, sig, seq, source, now=None, verified=False):
     """Bench an UNVERIFIED lead: selectors that were never shown to reproduce sig.
 
     Used where minimization could not produce a culprit (the program running when
@@ -312,6 +312,13 @@ def bench_lead(state, sig, seq, source, now=None):
     since the evidence is weak. Recorded under `leads` with its source, never as
     the record's minimized_sequence, so it is not mistaken for a reproducer.
     Returns on_crash's summary, or None when seq names no selector.
+
+    verified=True is for a culprit that WAS shown to reproduce, but has no
+    on_crash path: a hang minimized by triage (--target-hang) and re-checked to
+    hang alone. It is benched the same way -- one selector off, several rotating;
+    on_crash's REPETITION tolerance does not fit a program that costs a reboot
+    every time -- and recorded as the record's minimized sequence and culprit,
+    so status and `replay` treat it as a reproducer.
     """
     now = now or now_iso()
     distinct = distinct_selectors(seq or [])
@@ -330,7 +337,11 @@ def bench_lead(state, sig, seq, source, now=None):
     if rec["disposition"] not in (DISABLED, ROTATING):
         rec["category"], rec["disposition"] = cat, disp
     rec.setdefault("leads", []).append(
-        {"selectors": distinct, "source": str(source), "at": now, "verified": False})
+        {"selectors": distinct, "source": str(source), "at": now, "verified": bool(verified)})
+    if verified:
+        rec["minimized_sequence"] = list(seq)
+        rec["culprit_selectors"] = distinct
+        rec["culprit"] = str(source)
     rec["exhausted_count"] = 0
     return {"decision": "lead", "category": rec["category"],
             "disposition": rec["disposition"], "disabled": disabled_set(state)}

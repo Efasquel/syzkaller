@@ -168,6 +168,16 @@ class ExhaustedLead(unittest.TestCase):
         self.assertEqual(len(q.disabled_set(s)), 1)    # one member off at a time
         self.assertIn("hang:job_t3", s["catalog"])     # created on the spot
 
+    def test_a_verified_hang_culprit_is_recorded_as_the_reproducer(self):
+        s = fresh()
+        res = q.bench_lead(s, "hang:abc", ["A", "A"], "culprit.syz", verified=True)
+        self.assertEqual((res["category"], res["disposition"]), (q.HARD, q.DISABLED))
+        rec = s["catalog"]["hang:abc"]
+        self.assertIs(rec["leads"][0]["verified"], True)
+        self.assertEqual(rec["minimized_sequence"], ["A", "A"])
+        self.assertEqual(rec["culprit_selectors"], ["A"])
+        self.assertEqual(rec["culprit"], "culprit.syz")
+
     def test_a_lead_without_selectors_benches_nothing(self):
         s = fresh()
         self.assertIsNone(q.bench_lead(s, "sigE", [], "empty.syz"))

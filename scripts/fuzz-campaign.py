@@ -202,6 +202,14 @@ DEFAULTS = {
     # Bench the program that wedged the executor (an UNVERIFIED lead, see
     # bench_hung_program) so one hang does not recur all run long.
     "bench_hung_programs": True,
+    # Before benching it, minimize the hung program to the call(s) that hang
+    # (triage.py --target-hang, see handle_hang_outcome), so a hang in
+    # `create; set_value(9); create` disables set_value(9), not create. Each
+    # hang triage costs reboots (2-4 typically, triage.HANG_MAX_REBOOTS at
+    # most), so at most this many per item; past it, and whenever triage cannot
+    # produce a culprit, the whole program is benched as an UNVERIFIED lead
+    # (bench_hung_programs) as before. 0 turns hang triage off.
+    "max_hang_triages": 3,
     # An executor that survives SIGKILL holds /dev/pishi until the box reboots.
     # The driver reboots for it (free_device_by_reboot), as triage does after a
     # hung probe. Set false in a campaign's limits to halt instead -- e.g. when
@@ -838,6 +846,10 @@ def init_state(name):
         "phase": None, "triage_job": None, "triage_bug_sig": None,
         "triage_boots": 0, "triage_seq": 0, "suppressed_sigs": [],
         "exhausted_sigs": [],
+        # Hang keys (hang:<sha1 of the program>) already given a hang triage, so
+        # the same program is never minimized twice, and how many each item
+        # spent (max_hang_triages).
+        "hang_triaged": [], "hang_triages": {},
         # Second bugs a triage job surfaced, waiting for a job of their own, and
         # per-job bookkeeping (panics routed, bugs announced / queued).
         "triage_queue": [], "triage_seen": {},
@@ -926,6 +938,7 @@ COORDINATOR_DEFAULTS = {
     "phase": "fuzzing", "triage_job": None, "triage_bug_sig": None,
     "triage_boots": 0, "triage_seq": 0, "suppressed_sigs": [],
         "exhausted_sigs": [],
+    "hang_triaged": [], "hang_triages": {},
     "panic_sig_watermark": 0.0,
     # Clocks added after the first campaigns ran; absent in their state files.
     "triage_seconds": 0.0, "overhead_seconds": 0.0,
@@ -1678,12 +1691,15 @@ def config_triage_flags(cfg):
     return out
 
 
-def begin_triage(s, d, sig, ring=None):
+def begin_triage(s, d, sig, ring=None, hang=False):
     """Pause fuzzing and stand up a triage job for a new bug. Returns True on
     success; on any failure the campaign just resumes fuzzing (no phase change).
 
     `ring` defaults to the session's ring buffer; a queued second bug brings its
-    own (a one-slot ring holding the program that crashed with it)."""
+    own (a one-slot ring holding the program that crashed with it), and so does
+    a hang. hang=True makes a --target-hang job: `sig` is then the hang key
+    (hang:<hash>), which names the job and its quarantine record, and triage
+    minimizes toward the program hanging rather than a panic signature."""
     if ring is None:
         info = inspect(s["session_id"]) if s.get("session_id") else {"found": False}
         workdir = info.get("workdir")
@@ -1723,9 +1739,11 @@ def begin_triage(s, d, sig, ring=None):
         return False
     tri.update(config_triage_flags(cfg_path))
     # Pin the target signature so triage's crash gate is active from the first
-    # subset (a second bug firing during minimization won't misdirect it).
-    args = ["new", job_label(job), "--ring", str(ring), "--target-sig", sig, "--force",
-            "--campaign", s["name"]]
+    # subset (a second bug firing during minimization won't misdirect it). A hang
+    # has none: its target is the hang itself.
+    target = ["--target-hang"] if hang else ["--target-sig", sig]
+    args = ["new", job_label(job), "--ring", str(ring)] + target + [
+        "--force", "--campaign", s["name"]]
     if idir:
         args += ["--dir", job]
     if cfg_path:
@@ -1747,6 +1765,7 @@ def begin_triage(s, d, sig, ring=None):
     s["phase"] = "triaging"
     s["triage_job"] = job
     s["triage_bug_sig"] = sig
+    s["triage_hang"] = bool(hang)
     s["triage_boots"] = 0
     # Not necessarily new -- the quarantine only sends confirmed recurrences and
     # escapes here, so say what it is rather than implying a first sighting.
@@ -1772,23 +1791,25 @@ def _bench_culprit(s, culprit):
         log("already benched in %s: %s" % (cfg.name, n))
 
 
-def bench_lead_program(s, cfg, key, program, why):
+def bench_lead_program(s, cfg, key, program, why, verified=False):
     """Bench `program`'s selectors under quarantine key `key` as an UNVERIFIED
-    lead. Returns True if anything was benched."""
+    lead (verified=True: a minimized hang culprit, see qm.bench_lead). Returns
+    True if anything was benched."""
     try:
         seq = culprit_sequence(program)
     except RuntimeError as e:
         log("  cannot read selectors from %s (%s); nothing benched" % (program, e))
         return False
     qs = load_qstate(cfg)
-    res = qm.bench_lead(qs, key, seq, program)
+    res = qm.bench_lead(qs, key, seq, program, verified=verified)
     if res is None:
         log("  %s names no selector; nothing benched" % program)
         return False
     save_qstate(cfg, qs)
     apply_disabled(cfg, qs)
-    log("  benched UNVERIFIED lead for %s (%s): %s -> %s/%s; disabled=%s"
-        % (key, why, program, res["category"], res["disposition"], res["disabled"]))
+    log("  benched %s for %s (%s): %s -> %s/%s; disabled=%s"
+        % ("VERIFIED culprit" if verified else "UNVERIFIED lead", key, why, program,
+           res["category"], res["disposition"], res["disabled"]))
     return True
 
 
@@ -1832,32 +1853,154 @@ def hung_ring_program(workdir, dst):
     return None
 
 
-def bench_hung_program(s, d, info):
-    """A program wedged the executor during fuzzing: bench its selectors as an
-    UNVERIFIED lead, so the same hang does not cost a reboot again and again.
-    Crashes reach triage; a hang cannot yet (triage minimizes towards a panic
-    signature, and a hung probe is not a reproduction), so this is the stopgap.
-    One selector is disabled outright, several become a SOFT rotating group.
-    The key is the program's hash, so the same program hanging again adds to one
-    record. Returns the key, or None when nothing was benched."""
+def hung_program(s, info):
+    """(key, program) for the program that wedged the executor during fuzzing,
+    copied out of the ring under the item's hangs/; (None, None) when the ring
+    does not name it. The key is hang:<sha1[:12] of the program>, so the same
+    program hanging again lands on one quarantine record."""
     cfg = s.get("current_config")
     workdir = info.get("workdir")
     if not (cfg and workdir):
-        log("hang: no config or workdir; nothing benched")
-        return None
+        log("hang: no config or workdir; the hung program is unknown")
+        return None, None
     idir = effective_item_dir(cfg) or Path(workdir)
     n = sum(1 for i in s.get("incidents") or [] if i.get("kind") == "hang")
     prog = hung_ring_program(workdir, Path(idir) / "hangs" / ("hang-%d.syz" % n))
     if not prog:
         log("hang: the ring does not name the executing program (no "
-            "ring_buffer/executing, or its slot was overwritten); nothing benched")
-        return None
+            "ring_buffer/executing, or its slot was overwritten)")
+        return None, None
     import hashlib
     key = "hang:%s" % hashlib.sha1(Path(prog).read_bytes()).hexdigest()[:12]
     log("hang: the executing program was %s" % prog)
-    if bench_lead_program(s, cfg, key, prog, "wedged the executor during fuzzing"):
+    return key, prog
+
+
+def bench_hung_program(s, d, info):
+    """A program wedged the executor during fuzzing: bench its selectors as an
+    UNVERIFIED lead, so the same hang does not cost a reboot again and again.
+    One selector is disabled outright, several become a SOFT rotating group.
+    The key is the program's hash, so the same program hanging again adds to one
+    record. Returns the key, or None when nothing was benched.
+
+    The fallback for a hang that triage does not minimize (handle_hang_outcome):
+    imprecise, since every selector in the program rotates off, not only the
+    one that hangs."""
+    key, prog = hung_program(s, info)
+    if not prog:
+        log("hang: nothing benched")
+        return None
+    if bench_lead_program(s, s.get("current_config"), key, prog,
+                          "wedged the executor during fuzzing"):
         return key
     return None
+
+
+def why_not_triage_hang(s, d, key):
+    """Why a hang should NOT get a triage of its own, or None."""
+    cap = d.get("max_hang_triages", DEFAULTS["max_hang_triages"])
+    if cap <= 0:
+        return "hang triage is off (max_hang_triages: 0)"
+    if key in (s.get("hang_triaged") or []):
+        return "this program was already triaged"
+    item = s.get("current_item") or "-"
+    spent = (s.get("hang_triages") or {}).get(item, 0)
+    if spent >= cap:
+        return "item %s has spent its %d hang triage(s)" % (item, cap)
+    return None
+
+
+def begin_hang_triage(s, d, key, prog):
+    """Minimize a hung program to the call(s) that hang: a --target-hang triage
+    job on a one-slot ring holding just that program. Returns True when the
+    campaign is triaging.
+
+    The executor that hung still holds the coverage device, and nothing triage
+    runs can work until the box reboots: the main loop's held-device check does
+    that before the job's first advance (triage_boots 0)."""
+    ring = (evidence_root(s) / "hang-triage" / ("%s_%s" % (key.replace(":", "_"),
+                                                           timefmt.now_ts())) / "ring_buffer")
+    try:
+        ring.mkdir(parents=True, exist_ok=True)
+        (ring / "slot_0000.syz").write_text("id=0\n" + Path(prog).read_text())
+    except OSError as e:
+        log("hang %s: cannot stage its program for triage: %s" % (key, e))
+        return False
+    if not begin_triage(s, d, key, ring=ring, hang=True):
+        return False
+    s.setdefault("hang_triaged", []).append(key)
+    item = s.get("current_item") or "-"
+    s.setdefault("hang_triages", {})[item] = s["hang_triages"].get(item, 0) + 1
+    s["triage_hang_program"] = str(prog)
+    return True
+
+
+def handle_hang_outcome(s, d, info):
+    """The coordinator work owed after a fuzzing hang. Returns True if the
+    campaign flipped to the triaging phase.
+
+    The hung program goes to a hang triage, which minimizes it to the call(s)
+    that hang and benches only those (finish_hang_triage). When it cannot -- the
+    ring does not name the program, the program was triaged before, the item's
+    max_hang_triages are spent, or the job cannot start -- the whole program is
+    benched as an UNVERIFIED lead (bench_hung_programs), the stopgap it was."""
+    inc = s["incidents"][-1] if s.get("incidents") else {}
+    if inc.get("kind") != "hang":
+        inc = {}
+    key, prog = hung_program(s, info)
+    if not prog:
+        inc["decision"] = "not benched"
+        return False
+    why = why_not_triage_hang(s, d, key)
+    if not why:
+        if begin_hang_triage(s, d, key, prog):
+            inc["decision"] = "triaging %s" % key
+            return True
+        why = "the triage job could not start"
+    log("hang %s: not triaged: %s" % (key, why))
+    if not d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
+        inc["decision"] = "not benched"
+        return False
+    ok = bench_lead_program(s, s.get("current_config"), key, prog,
+                            "wedged the executor during fuzzing")
+    inc["decision"] = "benched lead %s" % key if ok else "not benched"
+    return False
+
+
+def finish_hang_triage(s, d, st, job, cfg):
+    """Bench what a finished hang triage found, under its hang key. Returns a
+    short description of what was benched, for the closing log line.
+
+      DONE         the minimized culprit, re-checked to hang alone: benched as a
+                   VERIFIED culprit (one selector -> HARD, several -> SOFT).
+      unverified   a subset hung during the search but not again alone; its
+                   program is still far narrower than the whole: a lead.
+      hang-budget  the reboot budget ran out; the smallest program seen to hang
+                   is a lead.
+      anything else (nothing hung, or no culprit file): the whole program, as
+                   bench_hung_program would have, when bench_hung_programs."""
+    key = s.get("triage_bug_sig")
+    whole = s.get("triage_hang_program")
+    stage = (st or {}).get("stage")
+    kind = (st or {}).get("stuck_kind")
+    if stage == "DONE":
+        culprit = st.get("final_culprit") or st.get("conn_culprit")
+        if culprit and Path(culprit).exists() and bench_lead_program(
+                s, cfg, key, culprit, "minimized hang culprit, hangs alone", verified=True):
+            return "benched (verified culprit)"
+    elif kind in ("unverified", "hang-budget"):
+        lead = st.get("conn_culprit") if kind == "unverified" else st.get("hang_culprit")
+        if lead and Path(lead).exists() and bench_lead_program(
+                s, cfg, key, lead, "smallest program seen to hang in triage (%s)" % kind):
+            return "benched (UNVERIFIED lead, %s)" % kind
+    log("  hang triage %s gave no culprit (%s); falling back to the whole program"
+        % (job_label(job), stage if stage == "DONE" else kind))
+    if (whole and Path(whole).exists() and cfg
+            and d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"])
+            and bench_lead_program(s, cfg, key, whole, "wedged the executor during "
+                                   "fuzzing; triage could not minimize it")):
+        return "benched (whole program, UNVERIFIED)"
+    return "not benched"
 
 
 def newest_ring_program(workdir, dst):
@@ -1934,7 +2077,8 @@ def route_triage_panics(s, st, job):
             continue
         seen["routed"].append(rep)       # a report that is gone will not come back
         sig = inc.get("signature")
-        other = bool(sig and target and sig != target)
+        # A hang job has no target panic: every panic it causes is another bug.
+        other = bool(sig and ((st or {}).get("target_hang") or (target and sig != target)))
         for dpath in PANIC_DIRS:
             cand = dpath / rep
             if _exists(cand):
@@ -2114,7 +2258,12 @@ def advance_triage(s, d):
     if not verified:
         log("triage %s STUCK (%s): %s"
             % (job, kind, st.get("stuck_reason", "no verified culprit")))
-    if kind in tri.NO_CULPRIT_KINDS or kind == "hang":
+    hang = bool(s.get("triage_hang"))
+    if hang:
+        # A hang triage: no signature, no bug inventory, never exhausted (the key
+        # is in hang_triaged, which is what keeps it from a second triage).
+        hang_result = finish_hang_triage(s, d, st, job, cfg)
+    elif kind in tri.NO_CULPRIT_KINDS or kind == "hang":
         if kind == "hang":
             bench_hang(s, job, cfg, st.get("hang_culprit"))
         else:
@@ -2147,11 +2296,13 @@ def advance_triage(s, d):
     # The quarantine owns the disable/rotate decision, but the campaign still
     # records which signatures it has spent a triage on -- that is what `status`
     # reports and what makes a re-triage of the same bug visible.
-    if sig and sig not in s["suppressed_sigs"]:
+    if sig and not hang and sig not in s["suppressed_sigs"]:
         s["suppressed_sigs"].append(sig)
     s["phase"] = "fuzzing"
     s["triage_job"] = None
     s["triage_bug_sig"] = None
+    s["triage_hang"] = False
+    s.pop("triage_hang_program", None)
     s["triage_boots"] = 0
     # Every panic this job caused is filed. Without moving the watermark past
     # them, the next fuzzing crash would fingerprint them all again -- and if its
@@ -2160,9 +2311,10 @@ def advance_triage(s, d):
                                    _newest_report_mtime())
     (s.get("triage_seen") or {}).pop(job, None)
     save_state(s)
-    log("triage %s %s; bug %s %s; resuming fuzzing"
-        % (job, "COMPLETE" if verified else "STUCK", sig,
-           "benched (verified reproducer)" if verified
+    log("triage %s %s; %s %s %s; resuming fuzzing"
+        % (job, "COMPLETE" if verified else "STUCK", "hang" if hang else "bug", sig,
+           hang_result if hang
+           else "benched (verified reproducer)" if verified
            else "exhausted (%s)" % kind if sig in s.get("exhausted_sigs", [])
            else "benched (UNVERIFIED lead)"))
     # A second bug this job (or an earlier one) surfaced goes next, before fuzzing.
@@ -2893,8 +3045,12 @@ def cmd_run(name):
         # marked running and its clock stamped: an executor left holding the
         # device means nothing can start on this boot. Also before the
         # operator's requests are read -- the reboot would take them with it.
-        # Not while triaging: triage reboots for its own hung probes.
-        if (s["phase"] != "triaging" and d.get("reboot_on_held_device", True)
+        # Not while triaging: triage reboots for its own hung probes -- except
+        # before a job's first advance (triage_boots 0), when no probe has run:
+        # a held device then is fuzzing's, e.g. the hang a hang triage was
+        # started for, and every probe of the job would time out on it.
+        if ((s["phase"] != "triaging" or not s.get("triage_boots"))
+                and d.get("reboot_on_held_device", True)
                 and any(r.get("status") in ("pending", "running")
                         for r in (s.get("items") or {}).values())):
             held = executors_holding_device()
@@ -3116,12 +3272,8 @@ def cmd_run(name):
         # recurrence that needs confirming, or an escape, is triaged; a tolerated
         # recurrence is handled in place. See quarantine_decide.
         triaging = outcome == "crash" and handle_crash(s, d, info)
-        if outcome == "hang" and d.get("bench_hung_programs",
-                                       DEFAULTS["bench_hung_programs"]):
-            key = bench_hung_program(s, d, info)
-            inc = s["incidents"][-1] if s.get("incidents") else {}
-            if inc.get("kind") == "hang":
-                inc["decision"] = "benched lead %s" % key if key else "not benched"
+        if outcome == "hang":
+            triaging = handle_hang_outcome(s, d, info)
         announce_incident(s)
         record_bug_line(s)
         save_state(s)

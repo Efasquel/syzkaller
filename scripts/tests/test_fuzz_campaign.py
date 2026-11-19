@@ -2775,10 +2775,12 @@ class DeviceHeldTest(unittest.TestCase):
         held, _ = self._held([self._rows("527 S %s exec" % self.BUILT)], kill=eperm)
         self.assertEqual(held, [])
 
-    def _run(self, reboot, **limits):
+    def _run(self, reboot, setup=None, **limits):
         """cmd_run on a one-item campaign whose device is held; `reboot` stands in
         for request_reboot. Returns (state, calls in order)."""
         s = fc.init_state("camp")
+        if setup:
+            setup(s)
         d = dict(fc.DEFAULTS, name="camp", items=[{"config": "/a.cfg", "max_hours": 1}], **limits)
         calls = []
 
@@ -2793,6 +2795,10 @@ class DeviceHeldTest(unittest.TestCase):
         def started(*a, **k):
             calls.append("ensure_running")
             raise RuntimeError("stop here")      # ends cmd_run instead of supervising
+
+        def advance(*a, **k):
+            calls.append("advance_triage")
+            raise self._Rebooted()               # ends cmd_run instead of triaging
 
         with mock.patch.object(fc, "STATE_DIR", self.dir), \
              mock.patch.object(fc, "RUN_DIR", self.dir), \
@@ -2811,7 +2817,9 @@ class DeviceHeldTest(unittest.TestCase):
                                lambda st: calls.append("take_requests") or []), \
              mock.patch.object(fc, "executors_holding_device",
                                lambda grace=0: [(527, "U", "syz-executor exec")]), \
-             mock.patch.object(fc, "ensure_running", started):
+             mock.patch.object(fc, "ensure_running", started), \
+             mock.patch.object(fc, "reconcile_triage_gap", lambda *a, **k: None), \
+             mock.patch.object(fc, "advance_triage", advance):
             try:
                 fc.cmd_run("camp")
             except self._Rebooted:
@@ -2832,6 +2840,28 @@ class DeviceHeldTest(unittest.TestCase):
         self.assertEqual(s["device_reboots"], 1)
         # no item was running: the relaunch must not bill this reboot to the next one
         self.assertIs(s.get("uncharged_reboot"), True)
+
+    @staticmethod
+    def _triaging(boots):
+        def setup(s):
+            s.update(status="running", phase="triaging", triage_job="camp_t1",
+                     triage_bug_sig="hang:abc", triage_hang=True, triage_boots=boots)
+            s["items"] = {}
+        return setup
+
+    def test_a_held_device_reboots_before_a_new_triage_job_runs(self):
+        """The hang a hang triage was started for still holds the device: its
+        first probe would time out, and in a hang search that is a positive."""
+        def reboot():
+            raise self._Rebooted()
+        s, calls = self._run(reboot, setup=self._triaging(0))
+        self.assertEqual(calls, ["session diagnose-hang", "reboot", "box went down"])
+
+    def test_a_running_triage_job_reboots_for_itself(self):
+        s, calls = self._run(lambda: self.fail("rebooted for a job's own hang"),
+                             setup=self._triaging(2))
+        self.assertNotIn("reboot", calls)
+        self.assertIn("advance_triage", calls)
 
     def test_the_relaunch_charges_that_reboot_to_no_item(self):
         s = fc.init_state("camp")
@@ -4131,6 +4161,169 @@ class StuckExecBetweenPollsTest(unittest.TestCase):
     def test_defaults_catch_a_wedge_within_six_minutes(self):
         self.assertLessEqual(fc.DEFAULTS["exec_stuck_seconds"]
                              + fc.DEFAULTS["stuck_check_seconds"], 360)
+
+
+class HangTriageTest(unittest.TestCase):
+    """A program that wedged the executor during fuzzing is minimized by a hang
+    triage (triage.py --target-hang) on a one-slot ring, and only the call(s)
+    that hang are benched; the whole program is the fallback."""
+
+    PROG = ("syz_IOConnectCallMethod$Foo_1(0x0)\n"
+            "syz_IOConnectCallMethod$Foo_9(0x0)\n"
+            "syz_IOConnectCallMethod$Foo_1(0x0)\n")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.cfg = write_cfg(self.dir, {"target": "darwin/arm64", "enable_syscalls": ["a"]})
+        ring = self.dir / "workdir" / "ring_buffer"
+        ring.mkdir(parents=True)
+        (ring / "slot_0000.syz").write_text("id=42\n" + self.PROG)
+        (ring / "executing").write_text("id=42\n")
+        self.info = {"workdir": str(self.dir / "workdir")}
+        self.s = fc.init_state("camp")
+        self.s.update(status="running", phase="fuzzing", current_config=str(self.cfg),
+                      current_item="i1", incidents=[{"kind": "hang"}])
+        self.d = dict(fc.DEFAULTS)
+        self.calls = []
+        for p in (mock.patch.object(fc, "STATE_DIR", self.dir / "state"),
+                  mock.patch.object(fc, "save_state", lambda st: None),
+                  mock.patch.object(fc, "triage",
+                                    lambda *a, **k: self.calls.append(a) or (0, ""))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def disabled(self):
+        return json.loads(self.cfg.read_text()).get("disable_syscalls", [])
+
+    def catalog(self):
+        return fc.load_qstate(str(self.cfg))["catalog"]
+
+    def hang(self, selectors=("syz_IOConnectCallMethod$Foo_1", "syz_IOConnectCallMethod$Foo_9")):
+        with mock.patch.object(fc, "culprit_sequence", lambda c: list(selectors)):
+            return fc.handle_hang_outcome(self.s, self.d, self.info)
+
+    def test_a_hang_starts_a_hang_triage_on_a_one_slot_ring(self):
+        self.assertTrue(self.hang())
+        args = self.calls[0]
+        self.assertEqual(args[0], "new")
+        self.assertIn("--target-hang", args)
+        self.assertNotIn("--target-sig", args)
+        ring = Path(args[args.index("--ring") + 1])
+        self.assertEqual([p.name for p in ring.iterdir()], ["slot_0000.syz"])
+        self.assertEqual((ring / "slot_0000.syz").read_text(), "id=0\n" + self.PROG)
+        key = self.s["triage_bug_sig"]
+        import hashlib
+        self.assertEqual(key, "hang:" + hashlib.sha1(self.PROG.encode()).hexdigest()[:12])
+        self.assertEqual((self.s["phase"], self.s["triage_hang"]), ("triaging", True))
+        self.assertEqual(self.s["hang_triaged"], [key])
+        self.assertEqual(self.s["hang_triages"], {"i1": 1})
+        self.assertEqual(self.s["incidents"][-1]["decision"], "triaging %s" % key)
+        self.assertEqual(self.disabled(), [])          # nothing benched yet
+
+    def test_a_crash_triage_is_not_a_hang_one(self):
+        ring = self.dir / "workdir" / "ring_buffer"
+        self.assertTrue(fc.begin_triage(self.s, self.d, "SIG1", ring=ring))
+        self.assertIn("--target-sig", self.calls[0])
+        self.assertNotIn("--target-hang", self.calls[0])
+        self.assertIs(self.s["triage_hang"], False)
+
+    def fallback(self, why):
+        self.assertFalse(self.hang(), why)
+        self.assertEqual(self.s["phase"], "fuzzing")
+        self.assertEqual(self.calls, [])
+        # the stopgap: the whole program as an UNVERIFIED lead -> a SOFT group
+        key = self.s["incidents"][-1]["decision"].split()[-1]
+        rec = self.catalog()[key]
+        self.assertEqual(rec["disposition"], fc.qm.ROTATING)
+        self.assertFalse(rec["leads"][0]["verified"])
+
+    def test_the_same_program_is_never_triaged_twice(self):
+        self.s["hang_triaged"] = [fc.hung_program(self.s, self.info)[0]]
+        self.fallback("a second triage of the same hang")
+
+    def test_the_per_item_cap_falls_back_to_benching_the_program(self):
+        self.s["hang_triages"] = {"i1": self.d["max_hang_triages"]}
+        self.fallback("a triage past max_hang_triages")
+
+    def test_hang_triage_can_be_turned_off(self):
+        self.d["max_hang_triages"] = 0
+        self.fallback("a triage with max_hang_triages 0")
+
+    def test_a_triage_that_cannot_start_falls_back(self):
+        with mock.patch.object(fc, "triage", lambda *a, **k: (1, "boom")):
+            self.assertFalse(self.hang())
+        self.assertIn("benched lead", self.s["incidents"][-1]["decision"])
+
+    def finish(self, st, selectors):
+        self.assertTrue(self.hang())
+        key = self.s["triage_bug_sig"]
+        with mock.patch.object(fc, "triage_state", lambda job: st), \
+             mock.patch.object(fc, "route_triage_panics", lambda *a, **k: None), \
+             mock.patch.object(fc, "attribute_bug",
+                               lambda *a, **k: self.fail("a hang went to the bug inventory")), \
+             mock.patch.object(fc, "culprit_sequence", lambda c: list(selectors)):
+            fc.advance_triage(self.s, self.d)
+        self.assertEqual(self.s["phase"], "fuzzing")
+        self.assertIs(self.s["triage_hang"], False)
+        self.assertEqual(self.s["exhausted_sigs"], [])     # a hang key is never "exhausted"
+        self.assertNotIn(key, self.s["suppressed_sigs"])
+        return key
+
+    def test_a_verified_single_call_culprit_is_disabled_outright(self):
+        culprit = self.dir / "final_culprit.syz"
+        culprit.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
+        key = self.finish({"stage": "DONE", "final_culprit": str(culprit)},
+                          ["syz_IOConnectCallMethod$Foo_9"])
+        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
+        rec = self.catalog()[key]
+        self.assertEqual((rec["category"], rec["disposition"]), (fc.qm.HARD, fc.qm.DISABLED))
+        self.assertTrue(rec["leads"][-1]["verified"])
+        self.assertEqual(rec["culprit"], str(culprit))
+        self.assertEqual(rec["culprit_selectors"], ["syz_IOConnectCallMethod$Foo_9"])
+
+    def test_a_repeated_selector_culprit_is_still_disabled(self):
+        # on_crash would TOLERATE one selector called twice (REPETITION); a hang
+        # costs a reboot every time, so it is disabled like a single call.
+        culprit = self.dir / "final_culprit.syz"
+        culprit.write_text("x\n")
+        self.finish({"stage": "DONE", "final_culprit": str(culprit)},
+                    ["syz_IOConnectCallMethod$Foo_9"] * 2)
+        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
+
+    def test_nothing_hanging_benches_the_whole_program(self):
+        key = self.finish({"stage": "STUCK", "stuck_kind": "no-repro"},
+                          ["syz_IOConnectCallMethod$Foo_1", "syz_IOConnectCallMethod$Foo_9"])
+        rec = self.catalog()[key]
+        self.assertEqual(rec["disposition"], fc.qm.ROTATING)
+        self.assertFalse(rec["leads"][-1]["verified"])
+        self.assertEqual(Path(rec["leads"][-1]["source"]).read_text(), self.PROG)
+
+    def test_a_spent_reboot_budget_benches_the_smallest_hang_as_a_lead(self):
+        small = self.dir / "small.syz"
+        small.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
+        key = self.finish({"stage": "STUCK", "stuck_kind": "hang-budget",
+                           "hang_culprit": str(small)}, ["syz_IOConnectCallMethod$Foo_9"])
+        rec = self.catalog()[key]
+        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
+        self.assertEqual(rec["leads"][-1]["source"], str(small))
+        self.assertFalse(rec["leads"][-1]["verified"])
+
+    def test_panics_during_a_hang_triage_are_all_other_bugs(self):
+        routed = []
+        st = {"target_hang": True, "target_signature": None,
+              "incidents": [{"report": "x.panic", "signature": "BEEF"}]}
+        panics = self.dir / "panics"
+        panics.mkdir()
+        (panics / "x.panic").write_text("x")
+        with mock.patch.object(fc, "PANIC_DIRS", [panics]), \
+             mock.patch.object(fc, "route_bug_registry",
+                               lambda p, *a, **kw: routed.append(kw.get("origin"))):
+            fc.route_triage_panics(self.s, st, "camp_t1")
+        self.assertEqual(routed, ["fuzz-during-triage"])
 
 
 class HungProgramTest(unittest.TestCase):
