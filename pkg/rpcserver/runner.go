@@ -382,6 +382,7 @@ func (runner *Runner) handleExecutingMessage(msg *flatrpc.ExecutingMessage) erro
 	switch req.Type {
 	case flatrpc.RequestTypeProgram:
 		data = req.Prog.Serialize()
+		runner.ringBuf.MarkExecuting(int(msg.Id))
 	case flatrpc.RequestTypeBinary:
 		data = []byte(fmt.Sprintf("executing binary %v\n", req.BinaryFile))
 	case flatrpc.RequestTypeGlob:
