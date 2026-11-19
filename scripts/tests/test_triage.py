@@ -313,8 +313,8 @@ class FakeRingRepro:
         return types.SimpleNamespace(returncode=self.rc, stdout="")
 
 
-class OutcomeTest(unittest.TestCase):
-    """What each way a minimization can end turns the job into."""
+class JobFixture:
+    """A job mid-minimization, with syz-ring-repro faked (see play)."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -357,6 +357,10 @@ class OutcomeTest(unittest.TestCase):
             (jdir / name).write_text(json.dumps(kw))
             (jdir / "culprit.syz").write_text("culprit\n")
         return write
+
+
+class OutcomeTest(JobFixture, unittest.TestCase):
+    """What each way a minimization can end turns the job into."""
 
     def test_conn_search_with_no_hit_replays_the_ring(self):
         st, _ = self.play(self.checkpoint(
@@ -469,6 +473,129 @@ class OutcomeTest(unittest.TestCase):
         self.assertEqual(st["other_bugs"]["beef01"]["program"],
                          str(self.jdir / "other_beef01.syz"))
         self.assertEqual(st["stage"], "MINIMIZE_CONN")   # the job itself goes on
+
+
+class HangTargetTest(JobFixture, unittest.TestCase):
+    """A --target-hang job: a hung probe is the result being searched for, so it
+    reboots the box as progress, is never counted toward MAX_HANGS, and the job
+    is bounded by HANG_MAX_REBOOTS instead."""
+
+    def setUp(self):
+        super().setUp()
+        self.st.update(target_hang=True, target_signature=None)
+        triage.save_job(self.st)
+        self.boot = time.time() - 600
+        triage.bootinfo.boot_epoch = lambda: self.boot
+
+    def found(self, unit="5", prog="a()\nb()\n", stage_file="conn_state.json"):
+        def write(jdir, cmd):
+            if cmd[0] == "rr":
+                (jdir / stage_file).write_text(json.dumps(
+                    {"memo": {unit: True}, "hanging": unit, "hanging_at": time.time(),
+                     "target_hang": True}))
+                (jdir / "hang.syz").write_text(prog)
+        return write
+
+    def test_new_with_target_hang_records_it_and_refuses_a_signature(self):
+        ring = self.tmp / "ring"
+        triage.cmd_new("h", str(ring), "ex", "rr", None, None, None, None, None, None,
+                       -1, 0, True, job_dir_arg=str(self.tmp / "h"), target_hang=True)
+        st = triage.load_job(str(self.tmp / "h"))
+        self.assertIs(st["target_hang"], True)
+        self.assertIsNone(st["target_signature"])
+        with self.assertRaises(SystemExit):
+            triage.cmd_new("h2", str(ring), "ex", "rr", None, None, None, None, None,
+                           None, -1, 0, True, target_sig="abcd",
+                           job_dir_arg=str(self.tmp / "h2"), target_hang=True)
+
+    def test_the_minimizer_is_asked_for_a_hang_not_a_signature(self):
+        _, fake = self.play(self.found(), rc=1)
+        cmd = fake.calls[0]
+        self.assertIn("-target_hang", cmd)
+        self.assertNotIn("-target_sig", cmd)
+        self.assertIn("-confirm_cmd", cmd)
+
+    def test_a_crash_job_is_not_asked_for_a_hang(self):
+        self.st.update(target_hang=False, target_signature="abcd")
+        triage.save_job(self.st)
+        _, fake = self.play(self.checkpoint("conn_state.json", memo={}))
+        self.assertNotIn("-target_hang", fake.calls[0])
+        self.assertIn("-target_sig", fake.calls[0])
+
+    def test_a_hang_is_progress_not_an_obstacle(self):
+        triage.REBOOT_ON_HANG = True
+        for _ in range(triage.MAX_HANGS + 1):
+            # rc=1 for the probe that hung, and for the "reboot" (no 300s grace).
+            st, fake = self.play(self.found(), rc=1)
+            st.pop("needs_reboot", None)            # the reboot "happened"
+            triage.save_job(st)
+        self.assertEqual(st["stage"], "MINIMIZE_CONN")   # never STUCK on hangs
+        self.assertEqual(fake.calls[-1], triage.REBOOT_CMD)
+        self.assertTrue(all(h["found"] for h in st["hangs"]))
+        self.assertEqual(st["hangs"][0]["calls"], 2)
+        self.assertEqual(Path(st["hangs"][0]["program"]).read_text(), "a()\nb()\n")
+
+    def test_a_panic_while_hunting_a_hang_is_another_bug_never_the_target(self):
+        self.panic_dir = self.tmp / "panics"
+        self.panic_dir.mkdir()
+        triage.PANIC_DIRS = [self.panic_dir]
+        (self.panic_dir / "x.panic").write_text("x")
+        with mock.patch.object(triage.cf, "fingerprint",
+                               lambda p: {"signature": "beef", "title": "t",
+                                          "crashing_kext": "k", "frames": []}):
+            triage.reconcile_panics(triage.load_job("j"))
+        st = triage.load_job("j")
+        self.assertIsNone(st["target_signature"])
+        self.assertTrue(st["incidents"][0]["other"])
+
+    def test_nothing_hanging_ends_no_repro_without_the_ring_detour(self):
+        st, _ = self.play(self.checkpoint(
+            "conn_state.json", memo={}, exhausted=True, target_hang=True))
+        self.assertEqual((st["stage"], st["stuck_kind"]), (triage.STUCK, "no-repro"))
+        self.assertIsNone(triage.result_path(st))
+
+    def test_a_verified_hang_culprit_finishes_like_a_crash_one(self):
+        self.st.update(stage="MINIMIZE_CALLS", conn_culprit=str(self.st["merged"]))
+        triage.save_job(self.st)
+        st, _ = self.play(self.checkpoint(
+            "call_state.json", memo={"2": True}, verified_crash="2", target_hang=True))
+        self.assertEqual(st["stage"], "DONE")
+        self.assertEqual(Path(st["final_culprit"]).read_text(), "culprit\n")
+        self.assertEqual(triage.result_path(st), st["final_culprit"])
+
+    def run_on_boot(self, boot):
+        self.boot = boot
+        triage.subprocess.run = FakeRingRepro(self.jdir, lambda j, c: None, rc=1)
+        triage.cmd_run("j")
+        return triage.load_job("j")
+
+    def test_reboots_are_counted_once_per_boot(self):
+        st = self.run_on_boot(1000)
+        st = self.run_on_boot(1000.5)          # the same boot, NTP-adjusted
+        self.assertEqual(triage.reboots_spent(st), 0)
+        st = self.run_on_boot(2000)
+        self.assertEqual(triage.reboots_spent(st), 1)
+
+    def test_the_reboot_budget_ends_with_the_smallest_hang_seen(self):
+        for n, prog in ((1, "a()\nb()\nc()\n"), (2, "b()\n"), (3, "a()\nb()\n")):
+            p = self.jdir / ("h%d.syz" % n)
+            p.write_text(prog)
+            self.st.setdefault("hangs", []).append(
+                {"unit": str(n), "found": True, "program": str(p),
+                 "calls": triage.count_calls(p)})
+        self.st["boots"] = [1000 + 100 * i for i in range(triage.HANG_MAX_REBOOTS)]
+        triage.save_job(self.st)
+        st = self.run_on_boot(1000 + 100 * triage.HANG_MAX_REBOOTS)
+        self.assertEqual((st["stage"], st["stuck_kind"]), (triage.STUCK, "hang-budget"))
+        self.assertEqual(Path(triage.result_path(st)).read_text(), "b()\n")
+        self.assertNotIn(st["stuck_kind"], triage.NO_CULPRIT_KINDS)
+
+    def test_a_crash_job_has_no_reboot_budget(self):
+        self.st.update(target_hang=False, target_signature="abcd",
+                       boots=[float(i) for i in range(50)])
+        triage.save_job(self.st)
+        st = self.run_on_boot(99999)
+        self.assertEqual(st["stage"], "MINIMIZE_CONN")
 
 
 class ProgressTest(unittest.TestCase):
