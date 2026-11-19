@@ -100,6 +100,13 @@ var (
 		"as <confirm_cmd> <target_sig> <since_epoch>; it should print 'match' / 'none' (both counted as the "+
 		"target crash) or 'other <sig>' (a different bug — not counted). Typically "+
 		"'python3 scripts/crash_fingerprint.py match-since --dir <panic-dir>'")
+	flagTargetHang = flag.Bool("target_hang", false, "with -minimize-conn/-minimize-calls, minimize toward a "+
+		"HANG instead of a crash: a probe that does not return within -prog_timeout reproduces, one that returns "+
+		"does not, and one that panics the box is a different bug (recorded like -target_sig's 'other', never a "+
+		"repro). A reproducing probe wedges the executor, so the run checkpoints it as a positive and exits "+
+		"non-zero for a reboot; the next launch resumes the search with that positive memoized. The culprit is "+
+		"verified by hanging on its own (one more reboot). Excludes -target_sig; -confirm_cmd, if given, names "+
+		"the bug behind a panic. See hang.go")
 	// A healthy program on this target runs in about 2ms (syz-manager's own
 	// "prog exec time"), so this is many hundreds of times the mean. It only ever
 	// pays out on a genuine hang: a program that finishes cancels the context
@@ -143,6 +150,15 @@ func main() {
 	target, err := prog.GetTarget(*flagOS, *flagArch)
 	if err != nil {
 		tool.Fail(err)
+	}
+
+	if *flagTargetHang {
+		if *flagTargetSig != "" {
+			tool.Failf("-target_hang and -target_sig are exclusive: a hang job has no panic to match")
+		}
+		if !*flagMinimizeConn && !*flagMinimizeCalls {
+			tool.Failf("-target_hang only applies to -minimize-conn and -minimize-calls")
+		}
 	}
 
 	// Connection-minimization and offline culprit emission both take a single

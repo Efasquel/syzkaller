@@ -134,6 +134,9 @@ func (s *replayState) recover(gate *crashGate) {
 }
 
 func newGate() *crashGate {
+	if *flagTargetHang {
+		return hangGate()
+	}
 	if *flagTargetSig == "" || *flagConfirmCmd == "" {
 		return nil
 	}

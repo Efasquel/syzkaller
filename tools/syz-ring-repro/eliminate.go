@@ -139,6 +139,16 @@ func minimize(target *prog.Target, p *prog.Prog, statePath, culpritPath string, 
 
 	state := loadDdState(statePath, red.n, progHash(p), red.label, gate)
 	logDdState(state)
+	if *flagTargetHang {
+		log.Logf(0, "Hang target: a subset that does not return within %ds REPRODUCES; "+
+			"each one found costs a reboot.", *flagProgTimeout)
+		// A hang from this very boot still wedges the device: every probe would
+		// time out, and here a timeout is a positive. Refuse rather than invent.
+		if key := state.pendingHangThisBoot(); key != "" {
+			tool.Failf("subset %s hung on this boot and the box has not rebooted since; the "+
+				"coverage device is still held. Reboot, then relaunch.", key)
+		}
+	}
 	saveOtherCrashes(state, statePath, culpritPath, red)
 	// culprit.syz is only written when the search completes. Any file left from an
 	// earlier run describes a different (or abandoned) reduction, and a stale one
@@ -197,7 +207,11 @@ func minimize(target *prog.Target, p *prog.Prog, statePath, culpritPath string, 
 		log.Logf(0, "Testing %s %v — %d calls ...", plural(popcount(mask), red.label), setBits(mask), len(sub.Calls))
 		if err := runProgramOnce(target, sub); err != nil {
 			// A hang is not an executor error and must not be counted as one.
+			// Hunting a hang, it is the answer (hang.go); otherwise an obstacle.
 			if errors.Is(err, errProgHang) {
+				if *flagTargetHang {
+					hangReproduced(state, statePath, culpritPath, key, sub, false)
+				}
 				failHang(state, statePath, culpritPath, key, sub)
 			}
 			execErrStreak++
@@ -230,7 +244,7 @@ func minimize(target *prog.Target, p *prog.Prog, statePath, culpritPath string, 
 		if err := saveDdState(statePath, state); err != nil {
 			tool.Failf("checkpoint: %v", err)
 		}
-		log.Logf(0, "  no crash (%s)", time.Since(probeStart).Round(time.Millisecond))
+		log.Logf(0, "  no %s (%s)", reproNoun(), time.Since(probeStart).Round(time.Millisecond))
 		return false
 	}
 
@@ -346,8 +360,8 @@ func verifyCulprit(target *prog.Target, state *ddState, statePath, culpritPath s
 		return true
 	}
 	if slices.Contains(state.VerifyFailed, key) {
-		log.Logf(0, "Culprit %v did NOT crash on its own — the crash during the search probably "+
-			"needed leftover state from an earlier test on the same boot.", units)
+		log.Logf(0, "Culprit %v did NOT %s on its own — the %s during the search probably "+
+			"needed leftover state from an earlier test on the same boot.", units, reproNoun(), reproNoun())
 		return false
 	}
 	state.CulpritTooLarge = false
@@ -374,6 +388,9 @@ func verifyCulprit(target *prog.Target, state *ddState, statePath, culpritPath s
 		// A hang is not a failed re-check: the culprit did not return, and the
 		// wedged executor holds the device, so nothing else can run this boot.
 		if errors.Is(err, errProgHang) {
+			if *flagTargetHang {
+				hangReproduced(state, statePath, culpritPath, key, sub, true)
+			}
 			failHang(state, statePath, culpritPath, key, sub)
 		}
 		log.Logf(0, "  (executor error during re-check: %v)", err)
@@ -385,7 +402,7 @@ func verifyCulprit(target *prog.Target, state *ddState, statePath, culpritPath s
 	if err := saveDdState(statePath, state); err != nil {
 		tool.Failf("checkpoint: %v", err)
 	}
-	log.Logf(0, "Culprit %v did NOT crash on its own.", units)
+	log.Logf(0, "Culprit %v did NOT %s on its own.", units, reproNoun())
 	return false
 }
 
@@ -401,11 +418,15 @@ func finishMinimize(p *prog.Prog, red reduction, minimal uint64, culpritPath str
 	status := "NOT verified (never re-checked on its own)"
 	if verified {
 		status = "verified (crashes on its own)"
+		if *flagTargetHang {
+			status = "verified (hangs on its own)"
+		}
 	} else if tooLarge {
 		status = fmt.Sprintf("NOT verified — over the executor's %d-call limit, so it could not be run",
 			maxExecCalls)
 	} else if exhausted {
-		status = "NOT verified — re-checked and it did NOT crash alone (search exhausted)"
+		status = fmt.Sprintf("NOT verified — re-checked and it did NOT %s alone (search exhausted)",
+			reproNoun())
 	}
 	log.Logf(0, "")
 	log.Logf(0, "Minimal culprit: %s, %s.", plural(popcount(minimal), red.label), status)
