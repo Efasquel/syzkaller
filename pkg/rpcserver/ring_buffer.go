@@ -16,8 +16,10 @@ import (
 // program. Only active in VM-less mode (type: "none").
 //
 // After a reboot, read all slot_NNNN.syz files in the ring_buffer/ directory
-// and sort by the id field to reconstruct execution order. The slot with the
-// highest id is the program that was about to execute when the crash occurred.
+// and sort by the id field to reconstruct execution order. The runner keeps
+// 2*procs programs in flight, so the slot with the highest id was SENT last but
+// is not necessarily the one executing: the executor reports the id it starts
+// (ExecutingMessage), and MarkExecuting records it in the file "executing".
 type RingBuffer struct {
 	mu   sync.Mutex
 	dir  string
@@ -65,6 +67,26 @@ func (rb *RingBuffer) WriteSync(id int, prog []byte) {
 	f.Write(content)
 	f.Sync();
 	f.Close()
+}
+
+// ExecutingFile names the file MarkExecuting writes in the ring directory.
+const ExecutingFile = "executing"
+
+// MarkExecuting records the id of the program the executor has just started,
+// as "id=N\n" in ring_buffer/executing. A program that hangs leaves its id
+// there, which is how a hang names its program: the newest slot may be one
+// queued behind it. Not fsynced: a hang leaves the kernel running, so the page
+// cache reaches the disk; a panic is located by the slots, as before.
+func (rb *RingBuffer) MarkExecuting(id int) {
+	if rb == nil {
+		return
+	}
+	path := filepath.Join(rb.dir, ExecutingFile)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("id=%d\n", id)), 0644); err != nil {
+		return
+	}
+	os.Rename(tmp, path)
 }
 
 // Close is a no-op; kept so callers do not need to nil-check before closing.
