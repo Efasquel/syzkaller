@@ -39,7 +39,12 @@ import (
 // is permanent. Comparing the boot time against when the attempt started tells
 // the two apart. Darwin-only (kern.boottime); elsewhere this returns 0 and
 // callers fall back to the old, more permissive behaviour.
-func bootEpoch() float64 {
+func bootEpoch() float64 { return bootEpochSource() }
+
+// bootEpochSource reads kern.boottime; tests substitute a simulated boot.
+var bootEpochSource = sysctlBootEpoch
+
+func sysctlBootEpoch() float64 {
 	out, err := exec.Command("sysctl", "-n", "kern.boottime").Output()
 	if err != nil {
 		return 0
@@ -76,8 +81,11 @@ func rebootedSince(at float64) bool {
 // land seconds after the reboot — and the Python side applies a small grace
 // window for clock skew.
 func gateNow() float64 {
-	return float64(time.Now().Unix())
+	return clockSource()
 }
+
+// clockSource is the wall clock in whole seconds; tests substitute a simulated one.
+var clockSource = func() float64 { return float64(time.Now().Unix()) }
 
 // crashGate is optional: a nil gate (or one missing its target or command)
 // treats every reboot as the target crash, i.e. the original behavior.
