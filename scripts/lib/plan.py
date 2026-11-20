@@ -60,6 +60,9 @@ DEFAULTS = {
     "max_hours": 6,
     "max_plateau_hours": None,
     "reuse_known_culprits": False,
+    # Bench every verified hang culprit's last call (bugs/known_hangs.json) at
+    # item start, wherever it is enabled. A hang costs a reboot each time.
+    "reuse_known_hangs": True,
 }
 LIMITS = {
     "max_crashes": 20,

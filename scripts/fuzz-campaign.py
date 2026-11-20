@@ -99,7 +99,8 @@ from lib import plan as planlib  # noqa: E402
 from lib import requests as req  # noqa: E402
 from lib import boxqueue  # noqa: E402
 from lib import schedule  # noqa: E402
-import bug_registry as br  # noqa: E402  (known_culprit; routing still shells out)
+import bug_registry as br  # noqa: E402
+from lib import knownhangs  # noqa: E402  (known_culprit; routing still shells out)
 from lib import timefmt  # noqa: E402
 from lib.style import style  # noqa: E402
 from lib.tablefmt import render, tabulate  # noqa: E402
@@ -208,10 +209,9 @@ DEFAULTS = {
     # create. Each hang triage costs reboots (about 4, triage.HANG_MAX_REBOOTS
     # at most), so at most this many per item; past it, and whenever triage
     # cannot produce a culprit, the whole program is benched as an UNVERIFIED
-    # lead (bench_hung_programs) as before. 0 turns hang triage off. The item's
-    # probe-result cache (hang_cache_path) makes a repeat cheap: every hang an
-    # earlier job paid a reboot for is reused, and a ring that holds a culprit
-    # already verified is benched at once, without a job (known_hang_culprit).
+    # lead (bench_hung_programs) as before. 0 turns hang triage off. A verified
+    # culprit is not triaged again in later campaigns: it goes to the known-hangs
+    # list and is benched at every item start (reuse_known_hangs).
     "max_hang_triages": 3,
     # An executor that survives SIGKILL holds /dev/pishi until the box reboots.
     # The driver reboots for it (free_device_by_reboot), as triage does after a
@@ -1694,7 +1694,7 @@ def config_triage_flags(cfg):
     return out
 
 
-def begin_triage(s, d, sig, ring=None, hang=False, result_cache=None):
+def begin_triage(s, d, sig, ring=None, hang=False):
     """Pause fuzzing and stand up a triage job for a new bug. Returns True on
     success; on any failure the campaign just resumes fuzzing (no phase change).
 
@@ -1745,8 +1745,6 @@ def begin_triage(s, d, sig, ring=None, hang=False, result_cache=None):
     # subset (a second bug firing during minimization won't misdirect it). A hang
     # has none: its target is the hang itself.
     target = ["--target-hang"] if hang else ["--target-sig", sig]
-    if hang and result_cache:
-        target += ["--result-cache", str(result_cache)]
     if hang and d.get("hang_max_reboots") is not None:
         target += ["--hang-max-reboots", str(d["hang_max_reboots"])]
     args = ["new", job_label(job), "--ring", str(ring)] + target + [
@@ -1855,7 +1853,7 @@ def bench_hang_culprit(s, cfg, key, program, why, bench_call=None, async_calls=N
     that blocks would have been removed, so the last call is the one that
     hangs; the earlier ones (create_surface in t2's) only set up state and
     carry most of the coverage. `bench_call` is what syz-ring-repro recorded
-    (ring_hang.json / the result cache); without it the file's last method or
+    (ring_hang.json); without it the file's last method or
     trap call. An (async) call breaks the reasoning -- a later call can run
     while it is still blocked -- so it is benched anyway, with a warning naming
     them. Each verified culprit benches its own last call, so a second hang in
@@ -1871,6 +1869,86 @@ def bench_hang_culprit(s, cfg, key, program, why, bench_call=None, async_calls=N
             "one that blocks; benching %s anyway" % (program, ", ".join(async_calls), bench_call))
     return bench_lead_program(s, cfg, key, program, "%s; its last call" % why, verified=True,
                               selectors=[bench_call])
+
+
+def known_hangs_path():
+    """The known-hangs list (lib/knownhangs.py): verified hang culprits, kept
+    beside the bug inventory so they outlive the campaign that found them."""
+    return BUGS_DIR / "known_hangs.json"
+
+
+def record_known_hang(s, st, job, culprit):
+    """Add (or update) the known-hangs entry for a hang triage that ended
+    VERIFIED, so later campaigns bench its last call at item start. Best-effort:
+    the culprit is already benched in this item."""
+    bench_call = (st or {}).get("bench_call") or last_hang_call(culprit)[0]
+    if not bench_call:
+        log("  known hangs: %s names no method or trap call; not recorded" % culprit)
+        return None
+    meta = item_meta(s.get("current_config")) or {}
+    source = {"campaign": s.get("name"), "item": s.get("current_item") or meta.get("item"),
+              "config": config_id(meta["config"]) if meta.get("config") else None,
+              "job": str(job), "at": now_iso()}
+    try:
+        hid, new = knownhangs.record(
+            known_hangs_path(), culprit, bench_call,
+            calls=(st or {}).get("calls"), selectors=(st or {}).get("selectors"),
+            async_calls=(st or {}).get("async_calls"), kext=target_of(s).get("kext"),
+            fmt=(st or {}).get("culprit_format"), verified_at=(st or {}).get("verified_at"),
+            verified_boot=(st or {}).get("verified_boot"), source=source, now=now_iso())
+    except (OSError, ValueError) as e:
+        log("  known hangs: could not record %s: %s" % (culprit, e))
+        return None
+    log("  known hangs: %s %s (bench %s) in %s"
+        % ("added" if new else "updated", hid, bench_call, known_hangs_path()))
+    return hid
+
+
+def known_hang_key(hid):
+    """The quarantine key a known hang is benched under."""
+    return "hang-known:%s" % hid
+
+
+def apply_known_hangs(s, d, cfg):
+    """Bench the last call of every known hang whose call this config enables,
+    before fuzzing starts: a hang verified in an earlier campaign is a fact
+    about the driver, and re-finding it costs a hang, a triage and its reboots.
+    HARD, verified, under hang-known:<id>, once per config (the record makes a
+    later start a no-op). Off with reuse_known_hangs: false in the campaign's
+    defaults. Returns the ids benched now."""
+    if not (d.get("defaults") or {}).get("reuse_known_hangs", True):
+        return []
+    path = known_hangs_path()
+    if not (cfg and path.exists()):
+        return []
+    conf = read_cfg(cfg)
+    if conf is None:
+        return []
+    qs = load_qstate(cfg)
+    benched = []
+    for e in knownhangs.applicable(knownhangs.load(path), conf):
+        key = known_hang_key(e["id"])
+        if key in qs["catalog"]:
+            continue
+        src = (e.get("sources") or [{}])[0]
+        res = qm.bench_lead(qs, key, [e["bench_call"]], e.get("program"), verified=True)
+        if res is None:
+            continue
+        qs["catalog"][key]["known_hang"] = {
+            "id": e["id"], "from": "%s/%s %s" % (src.get("campaign") or "?",
+                                                  src.get("item") or "?", src.get("job") or "?")}
+        benched.append(e["id"])
+        log("known hang %s: benched %s (HARD, verified %s by %s/%s; reuse_known_hangs)%s"
+            % (e["id"], e["bench_call"], timefmt.fmt_epoch(e["verified_at"], short=True)
+               if e.get("verified_at") else "earlier", src.get("campaign") or "?",
+               src.get("item") or "?",
+               "; WARNING: its culprit has async call(s) %s" % ", ".join(e["async_calls"])
+               if e.get("async_calls") else ""))
+    if benched:
+        save_qstate(cfg, qs)
+        s.setdefault("known_hangs_applied", {})[str(cfg)] = (
+            s.get("known_hangs_applied", {}).get(str(cfg), []) + benched)
+    return benched
 
 
 def bench_hang(s, job, cfg, program):
@@ -1970,14 +2048,6 @@ def why_not_triage_hang(s, d, key):
     return None
 
 
-def hang_cache_path(s):
-    """The probe-result cache shared by the hang triages of the current item
-    (syz-ring-repro -result_cache): hangs and panics a job paid a reboot for
-    are reused by the next, and verified culprits are listed for
-    known_hang_culprit."""
-    return evidence_root(s) / "hang_probe_cache.json"
-
-
 def stage_hang_ring(s, key, workdir, prog):
     """Copy the ring a hang triage works on out of the session's ring buffer:
     every slot up to and including the hung one (ring_buffer/executing names
@@ -2019,35 +2089,11 @@ def stage_hang_ring(s, key, workdir, prog):
     return ring
 
 
-def known_hang_culprit(s, ring):
-    """A VERIFIED hang culprit from the item's result cache that this ring
-    already holds (syz-ring-repro -hang-known, offline), as {"id", "program",
-    ...}, or None. Nothing runs on the device."""
-    cache = hang_cache_path(s)
-    if not (ring and cache.exists()):
-        return None
-    cmd = ringrepro_cmd() + ["-hang-known", "-result_cache", str(cache), str(ring)]
-    try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           text=True, timeout=120, cwd=str(REPO_ROOT))
-    except (OSError, subprocess.SubprocessError) as e:
-        log("hang: known-culprit check failed: %s" % e)
-        return None
-    lines = [ln for ln in (p.stdout or "").splitlines() if ln.strip()]
-    try:
-        out = json.loads(lines[-1]) if p.returncode == 0 and lines else {}
-    except ValueError:
-        out = {}
-    if out.get("known") and out.get("program") and Path(out["program"]).exists():
-        return out
-    return None
-
-
 def begin_hang_triage(s, d, key, prog, ring=None):
     """Minimize a hang to the call(s) it needs: a --target-hang triage job on
     the ring up to the hung program (stage_hang_ring; ring=None stages a
-    one-slot ring holding just `prog`), sharing the item's result cache.
-    Returns True when the campaign is triaging.
+    one-slot ring holding just `prog`). Returns True when the campaign is
+    triaging.
 
     The executor that hung still holds the coverage device, and nothing triage
     runs can work until the box reboots: the main loop's held-device check does
@@ -2056,7 +2102,7 @@ def begin_hang_triage(s, d, key, prog, ring=None):
         ring = stage_hang_ring(s, key, None, prog)
     if ring is None:
         return False
-    if not begin_triage(s, d, key, ring=ring, hang=True, result_cache=hang_cache_path(s)):
+    if not begin_triage(s, d, key, ring=ring, hang=True):
         return False
     s.setdefault("hang_triaged", []).append(key)
     item = s.get("current_item") or "-"
@@ -2071,11 +2117,9 @@ def handle_hang_outcome(s, d, info):
 
     The ring up to the hung program goes to a hang triage, which minimizes it
     to the call(s) the hang needs and benches only those (finish_hang_triage).
-    A ring that already holds a culprit an earlier triage VERIFIED (the item's
-    result cache) benches that culprit at once, as verified, with no job and no
-    reboot. When neither applies -- the ring does not name the program, the
-    program was triaged before, the item's max_hang_triages are spent, or the
-    job cannot start -- the whole program is benched as an UNVERIFIED lead
+    When it cannot -- the ring does not name the program, the program was
+    triaged before, the item's max_hang_triages are spent, or the job cannot
+    start -- the whole program is benched as an UNVERIFIED lead
     (bench_hung_programs), the stopgap it was."""
     inc = s["incidents"][-1] if s.get("incidents") else {}
     if inc.get("kind") != "hang":
@@ -2084,17 +2128,10 @@ def handle_hang_outcome(s, d, info):
     if not prog:
         inc["decision"] = "not benched"
         return False
-    ring = stage_hang_ring(s, key, info.get("workdir"), prog)
-    known = known_hang_culprit(s, ring)
-    if known and bench_hang_culprit(
-            s, s.get("current_config"), key, known["program"],
-            "known hang culprit %s (verified by %s)" % (known.get("id"), known.get("job") or "?"),
-            bench_call=known.get("bench_call"), async_calls=known.get("async_calls")):
-        inc["decision"] = "benched known culprit %s as %s" % (known.get("id"), key)
-        return False
     why = why_not_triage_hang(s, d, key)
     if not why:
-        if begin_hang_triage(s, d, key, prog, ring=ring):
+        ring = stage_hang_ring(s, key, info.get("workdir"), prog)
+        if ring and begin_hang_triage(s, d, key, prog, ring=ring):
             inc["decision"] = "triaging %s" % key
             return True
         why = "the triage job could not start"
@@ -2130,6 +2167,7 @@ def finish_hang_triage(s, d, st, job, cfg):
         if culprit and Path(culprit).exists() and bench_hang_culprit(
                 s, cfg, key, culprit, "minimized hang culprit, hangs alone",
                 bench_call=st.get("bench_call"), async_calls=st.get("async_calls")):
+            record_known_hang(s, st, job, culprit)
             return "benched (verified culprit, last call)"
     elif kind in ("unverified", "hang-budget"):
         lead = st.get("conn_culprit") if kind == "unverified" else st.get("hang_culprit")
@@ -2482,6 +2520,8 @@ def ensure_running(s, cfg, d=None):
     # The running config must reflect the current quarantine state (a fresh
     # escalation or a rotation changed disable_syscalls). Apply before start/resume
     # so syz-manager reads it and FilterCandidates prunes the corpus accordingly.
+    if d is not None:
+        apply_known_hangs(s, d, cfg)
     try:
         apply_disabled(cfg, load_qstate(cfg))
     except RuntimeError as e:
@@ -3972,6 +4012,7 @@ def cmd_log(name, follow=False, lines=40, item=None, triage_job=None, kind=None)
 def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=None,
             min_free_gb=None, crashloop_limit=None, crashloop_min_execs=None,
             triage_max_boots=None, max_plateau_hours=None, reuse_known_culprits=None,
+            reuse_known_hangs=None,
             watch_window=None, force=False, strict=False, description=None, copy=None,
             fresh_boot=None):
     """Create campaigns/<name>/: campaign.json, state.json (new), README.md.
@@ -4031,6 +4072,8 @@ def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=Non
         plan["defaults"]["max_plateau_hours"] = max_plateau_hours
     if reuse_known_culprits is not None:
         plan["defaults"]["reuse_known_culprits"] = bool(reuse_known_culprits)
+    if reuse_known_hangs is not None:
+        plan["defaults"]["reuse_known_hangs"] = bool(reuse_known_hangs)
     if watch_window is not None:
         plan["watch_window"] = bool(watch_window)
     if fresh_boot is not None:
@@ -4153,7 +4196,9 @@ def readme_block(name, p, box, s=None):
              "%.1fh total on the `%s` clock%s." % (
                  name, timefmt.fmt(now_iso(), short=True), len(rows),
                  hours, p["clock"],
-                 "; benches known culprits at first sighting" if p["defaults"].get("reuse_known_culprits") else ""),
+                 ("; benches known culprits at first sighting" if p["defaults"].get("reuse_known_culprits") else "")
+                 + ("" if p["defaults"].get("reuse_known_hangs", True)
+                    else "; known hangs NOT benched at item start")),
              "", "| item | config | max h | syscalls | drift from box.json |", "|---|---|---|---|---|"]
     lines += ["| %s |" % " | ".join(r) for r in rows]
     lines += ["",
@@ -4598,6 +4643,10 @@ def status_lines(name, prev=None):
         total = benchable_syscalls(cfg)
         row("  quarantine", quarantine_summary(load_qstate(cfg),
                                                len(total) if total is not None else None))
+        known = (s.get("known_hangs_applied") or {}).get(str(cfg))
+        if known:
+            row("  known hangs", "%d benched at item start from bugs/known_hangs.json (%s)"
+                % (len(known), ", ".join(known)))
         # What the box actually did, not just how long it was up: on this target
         # a config can burn an hour of wall clock and execute very little. This
         # run's count (exec_total restarts with every manager) and the config's
@@ -6566,6 +6615,11 @@ def main():
     sp.add_argument("--reuse-known-culprits", action="store_const", const=True,
                     help="bench a bug's verified culprit at first sighting instead of "
                          "re-minimizing it (default: every item pays its own triage)")
+    sp.add_argument("--no-reuse-known-hangs", dest="reuse_known_hangs", action="store_const",
+                    const=False,
+                    help="do not bench the known-hangs list (bugs/known_hangs.json) at item "
+                         "start (default: every verified hang culprit's last call is benched "
+                         "wherever it is enabled)")
     sp.add_argument("--no-watch-window", dest="watch_window", action="store_const", const=False,
                     help="do not open a Terminal running `status -w` at each driver start")
     sp.add_argument("--fresh-boot", dest="fresh_boot", action="store_const", const=True,
@@ -6728,7 +6782,8 @@ def main():
                 max_crashes=args.max_crashes, min_free_gb=args.min_free_gb,
                 crashloop_limit=args.crashloop_limit, crashloop_min_execs=args.crashloop_min_execs,
                 triage_max_boots=args.triage_max_boots, max_plateau_hours=args.max_plateau_hours,
-                reuse_known_culprits=args.reuse_known_culprits, watch_window=args.watch_window,
+                reuse_known_culprits=args.reuse_known_culprits,
+                reuse_known_hangs=args.reuse_known_hangs, watch_window=args.watch_window,
                 force=args.force, strict=args.strict, description=args.description,
                 copy=args.copy, fresh_boot=args.fresh_boot)
     elif args.cmd == "readme":

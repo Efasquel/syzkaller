@@ -4190,6 +4190,7 @@ class HangTriageTest(unittest.TestCase):
         self.d = dict(fc.DEFAULTS)
         self.calls = []
         for p in (mock.patch.object(fc, "STATE_DIR", self.dir / "state"),
+                  mock.patch.object(fc, "BUGS_DIR", self.dir / "bugs"),
                   mock.patch.object(fc, "save_state", lambda st: None),
                   mock.patch.object(fc, "triage",
                                     lambda *a, **k: self.calls.append(a) or (0, ""))):
@@ -4221,8 +4222,7 @@ class HangTriageTest(unittest.TestCase):
                          ["executing", "slot_0000.syz", "slot_0001.syz", "slot_0002.syz"])
         self.assertEqual((ring / "slot_0002.syz").read_text(), "id=42\n" + self.PROG)
         self.assertEqual((ring / "executing").read_text(), "id=42\n")
-        # The item's result cache goes to the job.
-        self.assertEqual(args[args.index("--result-cache") + 1], str(fc.hang_cache_path(self.s)))
+        self.assertNotIn("--result-cache", args)
         key = self.s["triage_bug_sig"]
         import hashlib
         self.assertEqual(key, "hang:" + hashlib.sha1(self.PROG.encode()).hexdigest()[:12])
@@ -4239,47 +4239,6 @@ class HangTriageTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in ring.iterdir()), ["executing", "slot_0000.syz"])
         self.assertEqual((ring / "slot_0000.syz").read_text(), "id=0\n" + self.PROG)
         self.assertEqual((ring / "executing").read_text(), "id=0\n")
-
-    def test_a_known_culprit_is_benched_as_verified_without_a_job(self):
-        culprit = self.dir / "known.syz"
-        culprit.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
-        seen = {}
-
-        def known(s, ring):
-            seen["ring"] = ring
-            return {"known": True, "id": "abc123", "program": str(culprit), "job": "t1"}
-        with mock.patch.object(fc, "known_hang_culprit", known):
-            self.assertFalse(self.hang(["syz_IOConnectCallMethod$Foo_9"]))
-        self.assertEqual(self.calls, [])                      # no triage job
-        self.assertEqual(self.s["phase"], "fuzzing")
-        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
-        key = self.s["incidents"][-1]["decision"].split()[-1]
-        rec = self.catalog()[key]
-        self.assertTrue(rec["leads"][-1]["verified"])
-        self.assertEqual(rec["leads"][-1]["source"], str(culprit))
-        self.assertIn("slot_0002.syz", [p.name for p in Path(seen["ring"]).iterdir()])
-
-    def test_the_known_culprit_check_is_offline_and_needs_a_cache(self):
-        ring = self.dir / "workdir" / "ring_buffer"
-        ran = []
-        culprit = self.dir / "known.syz"
-        culprit.write_text("x\n")
-
-        def run(cmd, **kw):
-            ran.append(cmd)
-            return mock.Mock(returncode=0, stdout='noise\n{"known": true, "id": "abc", '
-                             '"program": "%s"}\n' % culprit)
-        with mock.patch.object(fc, "evidence_root", lambda s: self.dir), \
-             mock.patch.object(fc.subprocess, "run", run):
-            self.assertIsNone(fc.known_hang_culprit(self.s, ring))   # no cache yet
-            self.assertEqual(ran, [])
-            (self.dir / "hang_probe_cache.json").write_text("{}")
-            got = fc.known_hang_culprit(self.s, ring)
-        self.assertEqual(got["id"], "abc")
-        cmd = ran[0]
-        self.assertIn("-hang-known", cmd)
-        self.assertEqual(cmd[cmd.index("-result_cache") + 1], str(self.dir / "hang_probe_cache.json"))
-        self.assertEqual(cmd[-1], str(ring))
 
     def test_a_hang_triage_has_room_for_its_reboot_budget(self):
         self.assertTrue(self.hang())
@@ -4392,15 +4351,6 @@ class HangTriageTest(unittest.TestCase):
         self.assertEqual(sorted(self.disabled()),
                          ["syz_IOConnectCallMethod$Foo_4", "syz_IOConnectCallMethod$Foo_9"])
 
-    def test_a_known_culprit_benches_its_recorded_last_call(self):
-        culprit = self.dir / "known.syz"
-        culprit.write_text("syz_IOConnectCallMethod$Foo_0(0x0)\nsyz_IOConnectCallMethod$Foo_9(0x0)\n")
-        known = {"known": True, "id": "abc", "program": str(culprit), "job": "t1",
-                 "bench_call": "syz_IOConnectCallMethod$Foo_9", "async_calls": []}
-        with mock.patch.object(fc, "known_hang_culprit", lambda s, ring: known):
-            self.assertFalse(self.hang(["unused"]))
-        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
-
     def test_a_repeated_selector_culprit_is_still_disabled(self):
         # on_crash would TOLERATE one selector called twice (REPETITION); a hang
         # costs a reboot every time, so it is disabled like a single call.
@@ -4440,6 +4390,128 @@ class HangTriageTest(unittest.TestCase):
                                lambda p, *a, **kw: routed.append(kw.get("origin"))):
             fc.route_triage_panics(self.s, st, "camp_t1")
         self.assertEqual(routed, ["fuzz-during-triage"])
+
+
+class KnownHangsTest(unittest.TestCase):
+    """Verified hang culprits go to <tree>/bugs/known_hangs.json and are benched
+    at every later item start that enables their last call."""
+
+    CULPRIT = ("syz_IOServiceOpen(&AUTO='x\\x00', 0x0, &AUTO=<r0=>0x0)\n"
+               "syz_IOConnectCallMethod$Foo_0(r0)\n"
+               "syz_IOConnectCallMethod$Foo_9(r0)\n")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.bugs = self.dir / "bugs"
+        self.culprit = self.dir / "final_culprit.syz"
+        self.culprit.write_text(self.CULPRIT)
+        self.s = fc.init_state("camp")
+        self.s.update(current_item="i1", phase="fuzzing")
+        for p in (mock.patch.object(fc, "BUGS_DIR", self.bugs),
+                  mock.patch.object(fc, "STATE_DIR", self.dir / "state"),
+                  mock.patch.object(fc, "save_state", lambda st: None),
+                  mock.patch.object(fc, "target_of", lambda s: {"kext": "IOSurface"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def st(self, **kw):
+        st = {"stage": "DONE", "final_culprit": str(self.culprit),
+              "bench_call": "syz_IOConnectCallMethod$Foo_9", "async_calls": [],
+              "verified_at": 1000.0, "verified_boot": 900.0}
+        st.update(kw)
+        return st
+
+    def hangs(self):
+        return fc.knownhangs.load(self.bugs / "known_hangs.json")["hangs"]
+
+    def test_a_verified_hang_triage_appends_an_entry(self):
+        cfg = write_cfg(self.dir, {"target": "darwin/arm64", "enable_syscalls": ["a"]})
+        self.s.update(current_config=str(cfg), triage_bug_sig="hang:abc",
+                      triage_hang_program=str(self.culprit))
+        with mock.patch.object(fc, "culprit_sequence", lambda c: ["unused"]):
+            fc.finish_hang_triage(self.s, dict(fc.DEFAULTS), self.st(), "camp/t3", str(cfg))
+        (e,) = self.hangs().values()
+        self.assertEqual(e["bench_call"], "syz_IOConnectCallMethod$Foo_9")
+        self.assertEqual(e["kext"], "IOSurface")
+        self.assertEqual(e["calls"], ["syz_IOServiceOpen", "syz_IOConnectCallMethod$Foo_0",
+                                      "syz_IOConnectCallMethod$Foo_9"])
+        self.assertEqual(e["selectors"], ["syz_IOConnectCallMethod$Foo_0",
+                                          "syz_IOConnectCallMethod$Foo_9"])
+        self.assertEqual((e["verified_at"], e["verified_boot"], e["async"]), (1000.0, 900.0, False))
+        self.assertEqual(e["sources"][0]["campaign"], "camp")
+        self.assertEqual(e["sources"][0]["job"], "camp/t3")
+        self.assertEqual(Path(e["program"]).read_text(), self.CULPRIT)   # a copy, kept
+        self.assertEqual(Path(e["program"]).parent, self.bugs / "known_hangs")
+
+    def test_an_unverified_end_records_nothing(self):
+        cfg = write_cfg(self.dir, {"target": "darwin/arm64", "enable_syscalls": ["a"]})
+        self.s.update(current_config=str(cfg), triage_bug_sig="hang:abc")
+        with mock.patch.object(fc, "culprit_sequence", lambda c: ["syz_IOConnectCallMethod$Foo_9"]):
+            fc.finish_hang_triage(self.s, dict(fc.DEFAULTS),
+                                  {"stage": "STUCK", "stuck_kind": "unverified",
+                                   "conn_culprit": str(self.culprit)}, "t", str(cfg))
+        self.assertFalse((self.bugs / "known_hangs.json").exists())
+
+    def test_the_same_culprit_is_deduplicated(self):
+        fc.record_known_hang(self.s, self.st(), "a/t1", str(self.culprit))
+        self.s["name"] = "camp2"
+        fc.record_known_hang(self.s, self.st(verified_at=2000.0), "b/t2", str(self.culprit))
+        (e,) = self.hangs().values()
+        self.assertEqual(e["count"], 2)
+        self.assertEqual([x["campaign"] for x in e["sources"]], ["camp", "camp2"])
+        self.assertEqual(e["verified_at"], 2000.0)
+        # Same last call, different sequence: a different culprit.
+        other = self.dir / "other.syz"
+        other.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
+        fc.record_known_hang(self.s, self.st(bench_call=None), "c/t1", str(other))
+        self.assertEqual(len(self.hangs()), 2)
+
+    def start(self, enable, d=None, disable=()):
+        cfg = write_cfg(self.dir, {"target": "darwin/arm64", "enable_syscalls": list(enable),
+                                   "disable_syscalls": list(disable)})
+        logged = []
+        with mock.patch.object(fc, "log", lambda m: logged.append(m)):
+            ids = fc.apply_known_hangs(self.s, d if d is not None else {"defaults": {}}, str(cfg))
+        return cfg, ids, logged
+
+    def test_known_hangs_are_benched_at_item_start_when_enabled(self):
+        hid = fc.record_known_hang(self.s, self.st(), "a/t1", str(self.culprit))
+        cfg, ids, logged = self.start(["syz_IOConnectCallMethod$Foo_*"])
+        self.assertEqual(ids, [hid])
+        qs = fc.load_qstate(str(cfg))
+        rec = qs["catalog"][fc.known_hang_key(hid)]
+        self.assertEqual((rec["category"], rec["disposition"]), (fc.qm.HARD, fc.qm.DISABLED))
+        self.assertTrue(rec["leads"][-1]["verified"])
+        self.assertEqual(rec["known_hang"]["id"], hid)
+        self.assertEqual(fc.qm.disabled_set(qs), ["syz_IOConnectCallMethod$Foo_9"])
+        self.assertTrue(any("known hang %s" % hid in m and "Foo_9" in m for m in logged), logged)
+        self.assertIn(fc.known_hang_key(hid), "\n".join(fc.quarantine_lines(str(cfg), qs)))
+        # A later start of the same config adds nothing and says nothing.
+        _, ids, logged = self.start(["syz_IOConnectCallMethod$Foo_*"])
+        self.assertEqual((ids, logged), ([], []))
+
+    def test_a_known_hang_whose_call_is_not_enabled_is_left_alone(self):
+        fc.record_known_hang(self.s, self.st(), "a/t1", str(self.culprit))
+        cfg, ids, _ = self.start(["syz_IOConnectCallMethod$Bar_*"])
+        self.assertEqual(ids, [])
+        self.assertEqual(fc.load_qstate(str(cfg))["catalog"], {})
+        _, ids, _ = self.start(["syz_IOConnectCallMethod$Foo_*"],
+                               disable=["syz_IOConnectCallMethod$Foo_9"])
+        self.assertEqual(ids, [])
+
+    def test_reuse_known_hangs_false_opts_out(self):
+        fc.record_known_hang(self.s, self.st(), "a/t1", str(self.culprit))
+        cfg, ids, _ = self.start(["syz_IOConnectCallMethod$Foo_*"],
+                                 d={"defaults": {"reuse_known_hangs": False}})
+        self.assertEqual(ids, [])
+        self.assertEqual(fc.load_qstate(str(cfg))["catalog"], {})
+
+    def test_the_plan_default_is_on(self):
+        self.assertIs(fc.planlib.DEFAULTS["reuse_known_hangs"], True)
 
 
 class HungProgramTest(unittest.TestCase):
