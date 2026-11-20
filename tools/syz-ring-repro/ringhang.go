@@ -65,6 +65,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -132,6 +133,42 @@ type ringHangState struct {
 	Format  string        `json:"format,omitempty"`
 	Via     string        `json:"via,omitempty"` // merged | xcall | slots
 	Known   *knownCulprit `json:"known_culprit,omitempty"`
+	// Unpruned is the culprit as verified, before dead producers were removed;
+	// set only when the pass removed something.
+	Unpruned string `json:"unpruned,omitempty"`
+	// BenchCall is the syscall the campaign benches for a culprit: its LAST
+	// method/trap call (see benchCall). AsyncCalls are its async calls, which
+	// make "the last call is the one that blocks" unsafe; AfterBench the calls
+	// that follow the benched one (closes).
+	BenchCall  string   `json:"bench_call,omitempty"`
+	AsyncCalls []string `json:"async_calls,omitempty"`
+	AfterBench []string `json:"after_bench,omitempty"`
+}
+
+// benchCall picks the call to bench for a culprit: its last method or trap
+// call. In a 1-minimal culprit run sequentially, every call after the one that
+// blocks would be removable, so the last call is the one that hangs; the
+// earlier ones only set up state (and carry most of the coverage). An async
+// call breaks that reasoning (a later call can run while it is still blocked),
+// so they are reported for a warning. The calls after the benched one (closes,
+// which the reductions never remove) are reported too.
+func benchCall(items []seqItem) (name string, async, after []string) {
+	for ii, it := range items {
+		for ci, c := range it.p.Calls {
+			if c.Props.Async {
+				async = append(async, fmt.Sprintf("%s #%d", c.Meta.Name, ci))
+			}
+			if isConnectCall(c.Meta.Name) {
+				name, after = c.Meta.Name, nil
+			} else if name != "" && ii == len(items)-1 {
+				after = append(after, c.Meta.Name)
+			}
+		}
+		if ii < len(items)-1 {
+			after = nil
+		}
+	}
+	return name, async, after
 }
 
 const ringHangKind = "ring-hang"
@@ -409,6 +446,7 @@ func runHangRing(target *prog.Target, dir string) error {
 	}
 	if k := matchKnownCulprit(loadKnownCulprits(), slotHashes(entries)); k != nil {
 		rh.Result, rh.Known, rh.Culprit, rh.Format, rh.Step = ringKnown, k, k.Program, k.Format, "done"
+		rh.BenchCall, rh.AsyncCalls = k.BenchCall, k.AsyncCalls
 		saveRingHangState(statePath, rh)
 		logRingResult(rh)
 		return nil
@@ -520,6 +558,20 @@ func finishRing(statePath, culpritPath string, rh *ringHangState, red reduction,
 func writeRingCulprit(statePath, culpritPath string, rh *ringHangState, red reduction,
 	mask uint64, entries []slotEntry) error {
 	items := red.probeItems(mask)
+	// The last pass: drop producers nobody uses (prune.go). Pure dead code, so
+	// no probe; the program as verified is kept beside the culprit.
+	pruned, notes := pruneItems(items)
+	for _, n := range notes {
+		log.Logf(0, "Dead producers: %s", n)
+	}
+	if len(pruned) > 0 && !bytes.Equal(renderItems(pruned), renderItems(items)) {
+		unpruned := strings.TrimSuffix(culpritPath, ".syz") + "_unpruned.syz"
+		if err := atomicWriteFile(unpruned, renderItems(items)); err != nil {
+			return fmt.Errorf("write culprit: %w", err)
+		}
+		rh.Unpruned = unpruned
+		items = pruned
+	}
 	if err := atomicWriteFile(culpritPath, renderItems(items)); err != nil {
 		return fmt.Errorf("write culprit: %w", err)
 	}
@@ -527,10 +579,12 @@ func writeRingCulprit(statePath, culpritPath string, rh *ringHangState, red redu
 	if len(items) > 1 {
 		rh.Format = formatMultiSlot
 	}
+	rh.BenchCall, rh.AsyncCalls, rh.AfterBench = benchCall(items)
 	saveRingHangState(statePath, rh)
 	if rh.Result == ringVerified {
 		abs, _ := filepath.Abs(culpritPath)
-		k := knownCulprit{Program: abs, Format: rh.Format, Job: jobID(), At: gateNow()}
+		k := knownCulprit{Program: abs, Format: rh.Format, Job: jobID(), At: gateNow(),
+			BenchCall: rh.BenchCall, AsyncCalls: rh.AsyncCalls}
 		for _, i := range rh.SlotCulprit {
 			k.SlotHashes = append(k.SlotHashes, rh.Slots[i].Hash)
 		}
@@ -554,6 +608,11 @@ func logRingResult(rh *ringHangState) {
 			rh.Known.ID, rh.Known.Job, rh.Known.Program)
 	case ringVerified:
 		log.Logf(0, "Ring hang: VERIFIED culprit (%s, via %s): %s", rh.Format, rh.Via, rh.Culprit)
+		log.Logf(0, "  bench: %s (its last call)", rh.BenchCall)
+		if len(rh.AsyncCalls) > 0 {
+			log.Logf(0, "  WARNING: async call(s) %v: the last call need not be the one that blocks",
+				rh.AsyncCalls)
+		}
 	case ringUnverified:
 		log.Logf(0, "Ring hang: culprit NOT verified -- it hung during the search but not again on "+
 			"its own (%s, via %s): %s", rh.Format, rh.Via, rh.Culprit)
@@ -569,7 +628,7 @@ func runHangKnown(target *prog.Target, dir string) error {
 	out := map[string]any{"known": false}
 	if k := matchKnownCulprit(loadKnownCulprits(), slotHashes(entries)); k != nil {
 		out = map[string]any{"known": true, "id": k.ID, "program": k.Program, "format": k.Format,
-			"job": k.Job}
+			"job": k.Job, "bench_call": k.BenchCall, "async_calls": k.AsyncCalls}
 	}
 	data, err := json.Marshal(out)
 	if err != nil {

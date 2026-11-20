@@ -108,6 +108,10 @@ type knownCulprit struct {
 	Format     string   `json:"format,omitempty"`
 	Job        string   `json:"job,omitempty"`
 	At         float64  `json:"at,omitempty"`
+	// BenchCall is the syscall benched for this culprit (its last call), and
+	// AsyncCalls its async calls, if any (see benchCall).
+	BenchCall  string   `json:"bench_call,omitempty"`
+	AsyncCalls []string `json:"async_calls,omitempty"`
 }
 
 type cacheData struct {

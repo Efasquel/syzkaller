@@ -218,6 +218,10 @@ func TestRingHangMergedPath(t *testing.T) {
 	if w.reboots != 4 {
 		t.Errorf("%d reboots, want 4", w.reboots)
 	}
+	if st.BenchCall != "syz_IOConnectCallMethod" || len(st.AsyncCalls) != 0 ||
+		strings.Join(st.AfterBench, ",") != "syz_IOServiceClose" {
+		t.Errorf("bench %q async %v after %v", st.BenchCall, st.AsyncCalls, st.AfterBench)
+	}
 	data, err := os.ReadFile(st.Culprit)
 	if err != nil {
 		t.Fatal(err)
@@ -386,7 +390,8 @@ func TestRingHangKnownCulpritFastPath(t *testing.T) {
 	w.probes = nil
 	w.newJob(filepath.Join(filepath.Dir(w.job), "t2"))
 	st := w.run()
-	if st.Result != ringKnown || st.Known == nil || st.Culprit != first.Culprit {
+	if st.Result != ringKnown || st.Known == nil || st.Culprit != first.Culprit ||
+		st.BenchCall != first.BenchCall {
 		t.Fatalf("second job = %+v, want the first job's culprit as known", st)
 	}
 	if len(w.probes) != 0 {
@@ -400,7 +405,7 @@ func TestRingHangKnownCulpritFastPath(t *testing.T) {
 	})
 	var got map[string]any
 	if err := json.Unmarshal([]byte(out), &got); err != nil || got["known"] != true ||
-		got["program"] != first.Culprit {
+		got["program"] != first.Culprit || got["bench_call"] != "syz_IOConnectCallMethod" {
 		t.Errorf("-hang-known printed %q", out)
 	}
 }
