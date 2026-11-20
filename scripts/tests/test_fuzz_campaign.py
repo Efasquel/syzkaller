@@ -4352,6 +4352,55 @@ class HangTriageTest(unittest.TestCase):
         self.assertEqual(rec["culprit"], str(culprit))
         self.assertEqual(rec["culprit_selectors"], ["syz_IOConnectCallMethod$Foo_9"])
 
+    def test_a_verified_culprit_benches_only_its_last_call(self):
+        culprit = self.dir / "final_culprit.syz"
+        culprit.write_text("syz_IOServiceOpen(&AUTO='x\\x00', 0x0, &AUTO=<r0=>0x0)\n"
+                           "syz_IOConnectCallMethod$Foo_0(r0)\n"
+                           "r1 = syz_IOConnectCallMethod$Foo_9(r0)\n"
+                           "syz_IOServiceClose(r0)\n")
+        # culprit_sequence would name both selectors; only the last call is benched.
+        key = self.finish({"stage": "DONE", "final_culprit": str(culprit)},
+                          ["syz_IOConnectCallMethod$Foo_0", "syz_IOConnectCallMethod$Foo_9"])
+        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
+        rec = self.catalog()[key]
+        self.assertEqual((rec["category"], rec["disposition"]), (fc.qm.HARD, fc.qm.DISABLED))
+        self.assertTrue(rec["leads"][-1]["verified"])
+
+    def test_the_recorded_bench_call_wins_and_async_calls_warn(self):
+        culprit = self.dir / "final_culprit.syz"
+        culprit.write_text("syz_IOConnectCallMethod$Foo_1(0x0) (async)\n"
+                           "syz_IOConnectCallMethod$Foo_9(0x0)\n")
+        logged = []
+        with mock.patch.object(fc, "log", lambda m: logged.append(m)):
+            self.finish({"stage": "DONE", "final_culprit": str(culprit),
+                         "bench_call": "syz_IOConnectCallMethod$Foo_9",
+                         "async_calls": ["syz_IOConnectCallMethod$Foo_1 #0"]}, ["unused"])
+        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
+        self.assertTrue(any("WARNING" in m and "Foo_1 #0" in m for m in logged), logged)
+        self.assertEqual(fc.last_hang_call(culprit),
+                         ("syz_IOConnectCallMethod$Foo_9", ["syz_IOConnectCallMethod$Foo_1 #0"]))
+
+    def test_each_verified_culprit_benches_its_own_last_call(self):
+        # A second hang in the same driver: its culprit's last call is the next
+        # one to go, under its own key; nothing stops the escalation.
+        for n, sel in ((1, "Foo_9"), (2, "Foo_4")):
+            culprit = self.dir / ("c%d.syz" % n)
+            culprit.write_text("syz_IOConnectCallMethod$Foo_0(0x0)\n"
+                               "syz_IOConnectCallMethod$%s(0x0)\n" % sel)
+            self.assertTrue(fc.bench_hang_culprit(self.s, str(self.cfg), "hang:k%d" % n,
+                                                  str(culprit), "test"))
+        self.assertEqual(sorted(self.disabled()),
+                         ["syz_IOConnectCallMethod$Foo_4", "syz_IOConnectCallMethod$Foo_9"])
+
+    def test_a_known_culprit_benches_its_recorded_last_call(self):
+        culprit = self.dir / "known.syz"
+        culprit.write_text("syz_IOConnectCallMethod$Foo_0(0x0)\nsyz_IOConnectCallMethod$Foo_9(0x0)\n")
+        known = {"known": True, "id": "abc", "program": str(culprit), "job": "t1",
+                 "bench_call": "syz_IOConnectCallMethod$Foo_9", "async_calls": []}
+        with mock.patch.object(fc, "known_hang_culprit", lambda s, ring: known):
+            self.assertFalse(self.hang(["unused"]))
+        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
+
     def test_a_repeated_selector_culprit_is_still_disabled(self):
         # on_crash would TOLERATE one selector called twice (REPETITION); a hang
         # costs a reboot every time, so it is disabled like a single call.

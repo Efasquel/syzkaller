@@ -1798,15 +1798,20 @@ def _bench_culprit(s, culprit):
         log("already benched in %s: %s" % (cfg.name, n))
 
 
-def bench_lead_program(s, cfg, key, program, why, verified=False):
+def bench_lead_program(s, cfg, key, program, why, verified=False, selectors=None):
     """Bench `program`'s selectors under quarantine key `key` as an UNVERIFIED
-    lead (verified=True: a minimized hang culprit, see qm.bench_lead). Returns
-    True if anything was benched."""
-    try:
-        seq = culprit_sequence(program)
-    except RuntimeError as e:
-        log("  cannot read selectors from %s (%s); nothing benched" % (program, e))
-        return False
+    lead (verified=True: a minimized hang culprit, see qm.bench_lead). With
+    `selectors`, bench exactly those instead of every selector the program
+    names (bench_hang_culprit: only its last call). Returns True if anything
+    was benched."""
+    if selectors:
+        seq = list(selectors)
+    else:
+        try:
+            seq = culprit_sequence(program)
+        except RuntimeError as e:
+            log("  cannot read selectors from %s (%s); nothing benched" % (program, e))
+            return False
     qs = load_qstate(cfg)
     res = qm.bench_lead(qs, key, seq, program, verified=verified)
     if res is None:
@@ -1818,6 +1823,54 @@ def bench_lead_program(s, cfg, key, program, why, verified=False):
         % ("VERIFIED culprit" if verified else "UNVERIFIED lead", key, why, program,
            res["category"], res["disposition"], res["disabled"]))
     return True
+
+
+HANG_BENCH_CALL_RE = re.compile(r"^\s*(?:r\d+\s*=\s*)?(syz_IOConnect(?:Call\w*Method|Trap\d+)[\w$]*)\(")
+
+
+def last_hang_call(program):
+    """(name, async_calls) for a culprit file without a recorded bench_call:
+    its last method/trap call, and the calls marked (async). Multi-slot files
+    read the same way (their '#' lines are skipped). (None, []) if unreadable."""
+    try:
+        lines = Path(program).read_text().splitlines()
+    except OSError:
+        return None, []
+    name, async_calls = None, []
+    for i, ln in enumerate(lines):
+        if ln.lstrip().startswith("#"):
+            continue
+        m = HANG_BENCH_CALL_RE.match(ln)
+        call = re.match(r"^\s*(?:r\d+\s*=\s*)?([\w$]+)\(", ln)
+        if call and re.search(r"\)\s*\([^()]*\basync\b[^()]*\)\s*$", ln):
+            async_calls.append("%s #%d" % (call.group(1), i))
+        if m:
+            name = m.group(1)
+    return name, async_calls
+
+
+def bench_hang_culprit(s, cfg, key, program, why, bench_call=None, async_calls=None):
+    """Bench a VERIFIED hang culprit by its LAST call only, as a single HARD
+    selector. In a 1-minimal culprit run in order, every call after the one
+    that blocks would have been removed, so the last call is the one that
+    hangs; the earlier ones (create_surface in t2's) only set up state and
+    carry most of the coverage. `bench_call` is what syz-ring-repro recorded
+    (ring_hang.json / the result cache); without it the file's last method or
+    trap call. An (async) call breaks the reasoning -- a later call can run
+    while it is still blocked -- so it is benched anyway, with a warning naming
+    them. Each verified culprit benches its own last call, so a second hang in
+    the same driver escalates to the next call by itself."""
+    if not bench_call:
+        bench_call, parsed = last_hang_call(program)
+        async_calls = async_calls or parsed
+    if not bench_call:
+        log("  %s names no method or trap call; benching every selector it names" % program)
+        return bench_lead_program(s, cfg, key, program, why, verified=True)
+    if async_calls:
+        log("  WARNING: culprit %s has async call(s) %s: the last call need not be the "
+            "one that blocks; benching %s anyway" % (program, ", ".join(async_calls), bench_call))
+    return bench_lead_program(s, cfg, key, program, "%s; its last call" % why, verified=True,
+                              selectors=[bench_call])
 
 
 def bench_hang(s, job, cfg, program):
@@ -2033,10 +2086,10 @@ def handle_hang_outcome(s, d, info):
         return False
     ring = stage_hang_ring(s, key, info.get("workdir"), prog)
     known = known_hang_culprit(s, ring)
-    if known and bench_lead_program(
+    if known and bench_hang_culprit(
             s, s.get("current_config"), key, known["program"],
             "known hang culprit %s (verified by %s)" % (known.get("id"), known.get("job") or "?"),
-            verified=True):
+            bench_call=known.get("bench_call"), async_calls=known.get("async_calls")):
         inc["decision"] = "benched known culprit %s as %s" % (known.get("id"), key)
         return False
     why = why_not_triage_hang(s, d, key)
@@ -2059,8 +2112,9 @@ def finish_hang_triage(s, d, st, job, cfg):
     """Bench what a finished hang triage found, under its hang key. Returns a
     short description of what was benched, for the closing log line.
 
-      DONE         the minimized culprit, re-checked to hang alone: benched as a
-                   VERIFIED culprit (one selector -> HARD, several -> SOFT).
+      DONE         the minimized culprit, re-checked to hang alone: its LAST call
+                   benched as a VERIFIED single selector (HARD), see
+                   bench_hang_culprit.
       unverified   a subset hung during the search but not again alone; its
                    program is still far narrower than the whole: a lead.
       hang-budget  the reboot budget ran out; the smallest program seen to hang
@@ -2073,9 +2127,10 @@ def finish_hang_triage(s, d, st, job, cfg):
     kind = (st or {}).get("stuck_kind")
     if stage == "DONE":
         culprit = st.get("final_culprit") or st.get("conn_culprit")
-        if culprit and Path(culprit).exists() and bench_lead_program(
-                s, cfg, key, culprit, "minimized hang culprit, hangs alone", verified=True):
-            return "benched (verified culprit)"
+        if culprit and Path(culprit).exists() and bench_hang_culprit(
+                s, cfg, key, culprit, "minimized hang culprit, hangs alone",
+                bench_call=st.get("bench_call"), async_calls=st.get("async_calls")):
+            return "benched (verified culprit, last call)"
     elif kind in ("unverified", "hang-budget"):
         lead = st.get("conn_culprit") if kind == "unverified" else st.get("hang_culprit")
         if lead and Path(lead).exists() and bench_lead_program(

@@ -651,7 +651,11 @@ class RingHangTest(JobFixture, unittest.TestCase):
 
     def test_a_verified_culprit_is_done(self):
         st, _ = self.play(self.answer(result="verified", format="multi-slot", via="xcall",
-                                      culprit=str(self.jdir / "culprit.syz")))
+                                      culprit=str(self.jdir / "culprit.syz"),
+                                      bench_call="syz_IOConnectCallMethod$X_2",
+                                      async_calls=["a #1"]))
+        self.assertEqual((st["bench_call"], st["async_calls"]),
+                         ("syz_IOConnectCallMethod$X_2", ["a #1"]))
         self.assertEqual(st["stage"], "DONE")
         self.assertEqual(Path(st["final_culprit"]).read_text(), "culprit()\n")
         self.assertEqual(st["culprit_format"], "multi-slot")

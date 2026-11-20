@@ -522,6 +522,10 @@ def run_hang_ring(st):
     st["ring_result"] = result
     st["culprit_format"] = r.get("format")
     st["ring_slot_culprit"] = r.get("slot_culprit")
+    # The culprit's last method/trap call, which the campaign benches, and the
+    # async calls that make that choice uncertain (ringhang.go benchCall).
+    st["bench_call"] = r.get("bench_call")
+    st["async_calls"] = r.get("async_calls") or []
     if result == "no-repro":
         st["stage"] = STUCK
         st["stuck_at"] = HANG_RING
