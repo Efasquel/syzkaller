@@ -598,6 +598,117 @@ class HangTargetTest(JobFixture, unittest.TestCase):
         self.assertEqual(st["stage"], "MINIMIZE_CONN")
 
 
+class RingHangTest(JobFixture, unittest.TestCase):
+    """A --target-hang job made now runs one stage, HANG_RING: syz-ring-repro
+    -hang-ring over the ring up to the hung program, whose ring_hang.json
+    result decides how the job ends."""
+
+    def setUp(self):
+        super().setUp()
+        self.st.update(target_hang=True, target_signature=None, stage=triage.HANG_RING,
+                       result_cache=str(self.tmp / "cache.json"))
+        triage.save_job(self.st)
+        self.boot = time.time() - 600
+        triage.bootinfo.boot_epoch = lambda: self.boot
+
+    def answer(self, **ring):
+        def write(jdir, cmd):
+            if cmd[0] != "rr":
+                return
+            if ring.get("culprit"):
+                Path(ring["culprit"]).write_text("culprit()\n")
+            (jdir / triage.HANG_RING_STATE).write_text(json.dumps(ring))
+        return write
+
+    def test_new_hang_jobs_start_in_hang_ring_with_the_budget_and_cache(self):
+        ring = self.tmp / "ring"
+        triage.cmd_new("h", str(ring), "ex", "rr", None, None, None, None, None, None,
+                       -1, 0, True, job_dir_arg=str(self.tmp / "h"), target_hang=True,
+                       result_cache=str(self.tmp / "c.json"))
+        st = triage.load_job(str(self.tmp / "h"))
+        self.assertEqual(st["stage"], triage.HANG_RING)
+        self.assertEqual(st["hang_max_reboots"], triage.HANG_MAX_REBOOTS)
+        self.assertEqual(triage.HANG_MAX_REBOOTS, 30)
+        self.assertEqual(st["result_cache"], str((self.tmp / "c.json").resolve()))
+        triage.cmd_new("c", str(ring), "ex", "rr", None, None, None, None, None, None,
+                       -1, 0, True, job_dir_arg=str(self.tmp / "c"))
+        self.assertEqual(triage.load_job(str(self.tmp / "c"))["stage"], "MERGE")
+
+    def test_the_command_is_hang_ring_over_the_ring_with_the_cache(self):
+        _, fake = self.play(self.answer(result="no-repro"))
+        cmd = fake.calls[0]
+        self.assertIn("-hang-ring", cmd)
+        self.assertEqual(cmd[cmd.index("-result_cache") + 1], self.st["result_cache"])
+        self.assertEqual(cmd[cmd.index("-job_id") + 1], "j")
+        self.assertEqual(cmd[cmd.index("-state") + 1], str(self.jdir / triage.HANG_RING_STATE))
+        self.assertEqual(cmd[-1], self.st["ring_buffer"])
+
+    def test_a_ring_that_does_not_hang_is_no_repro(self):
+        st, _ = self.play(self.answer(result="no-repro", slots=[{}, {}, {}]))
+        self.assertEqual((st["stage"], st["stuck_kind"]), (triage.STUCK, "no-repro"))
+        self.assertIn("3 slot(s)", st["stuck_reason"])
+        self.assertIsNone(triage.result_path(st))
+
+    def test_a_verified_culprit_is_done(self):
+        st, _ = self.play(self.answer(result="verified", format="multi-slot", via="xcall",
+                                      culprit=str(self.jdir / "culprit.syz")))
+        self.assertEqual(st["stage"], "DONE")
+        self.assertEqual(Path(st["final_culprit"]).read_text(), "culprit()\n")
+        self.assertEqual(st["culprit_format"], "multi-slot")
+        self.assertEqual(triage.result_path(st), st["final_culprit"])
+
+    def test_a_known_culprit_is_done_with_that_culprit(self):
+        known = self.tmp / "known.syz"
+        st, _ = self.play(self.answer(result="known-culprit", culprit=str(known),
+                                      known_culprit={"id": "abc", "job": "t1"}))
+        self.assertEqual(st["stage"], "DONE")
+        self.assertEqual(st["final_culprit"], str(known))
+        self.assertEqual(st["known_culprit"], "abc")
+
+    def test_an_unverified_culprit_is_a_lead(self):
+        st, _ = self.play(self.answer(result="unverified", format="syz", via="merged",
+                                      culprit=str(self.jdir / "culprit.syz")))
+        self.assertEqual((st["stage"], st["stuck_kind"]), (triage.STUCK, "unverified"))
+        self.assertEqual(Path(triage.result_path(st)).read_text(), "culprit()\n")
+
+    def test_no_answer_yet_resumes(self):
+        st, _ = self.play(self.answer(step="slots"))
+        self.assertEqual(st["stage"], triage.HANG_RING)
+
+    def test_a_hang_in_any_stage_is_found_and_rebooted_for(self):
+        def write(jdir, cmd):
+            if cmd[0] == "rr":
+                (jdir / "xcall_state.json").write_text(json.dumps(
+                    {"memo": {"3": True}, "hanging": "3", "hanging_at": time.time(),
+                     "target_hang": True}))
+                (jdir / "hang.syz").write_text("a()\nb()\n")
+        triage.REBOOT_ON_HANG = True
+        st, fake = self.play(write, rc=1)
+        self.assertEqual(st["stage"], triage.HANG_RING)
+        self.assertEqual(st["hangs"][0]["unit"], "xcall:3")
+        self.assertTrue(st["hangs"][0]["found"])
+        self.assertEqual(fake.calls[-1], triage.REBOOT_CMD)
+
+    def test_the_reboot_budget_is_per_job(self):
+        self.st["hang_max_reboots"] = 2
+        self.st["boots"] = [1000, 1100]
+        triage.save_job(self.st)
+        self.boot = 1200
+        triage.subprocess.run = FakeRingRepro(self.jdir, lambda j, c: None, rc=1)
+        triage.cmd_run("j")
+        st = triage.load_job("j")
+        self.assertEqual((st["stage"], st["stuck_kind"]), (triage.STUCK, "hang-budget"))
+        self.assertIn("budget of 2 reboots", st["stuck_reason"])
+
+    def test_progress_reads_the_active_step(self):
+        (self.jdir / triage.HANG_RING_STATE).write_text(json.dumps({"step": "merged"}))
+        (self.jdir / "merged_state.json").write_text(json.dumps(
+            {"n_units": 4, "memo": {"1": False, "f": True}, "attempting": "3"}))
+        p = triage.progress(triage.load_job("j"))
+        self.assertEqual((p["step"], p["unit"], p["tested"], p["hits"], p["pending_size"]),
+                         ("merged", "call", 2, 1, 2))
+
+
 class ProgressTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
