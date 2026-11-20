@@ -605,8 +605,7 @@ class RingHangTest(JobFixture, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        self.st.update(target_hang=True, target_signature=None, stage=triage.HANG_RING,
-                       result_cache=str(self.tmp / "cache.json"))
+        self.st.update(target_hang=True, target_signature=None, stage=triage.HANG_RING)
         triage.save_job(self.st)
         self.boot = time.time() - 600
         triage.bootinfo.boot_epoch = lambda: self.boot
@@ -620,26 +619,23 @@ class RingHangTest(JobFixture, unittest.TestCase):
             (jdir / triage.HANG_RING_STATE).write_text(json.dumps(ring))
         return write
 
-    def test_new_hang_jobs_start_in_hang_ring_with_the_budget_and_cache(self):
+    def test_new_hang_jobs_start_in_hang_ring_with_the_budget(self):
         ring = self.tmp / "ring"
         triage.cmd_new("h", str(ring), "ex", "rr", None, None, None, None, None, None,
-                       -1, 0, True, job_dir_arg=str(self.tmp / "h"), target_hang=True,
-                       result_cache=str(self.tmp / "c.json"))
+                       -1, 0, True, job_dir_arg=str(self.tmp / "h"), target_hang=True)
         st = triage.load_job(str(self.tmp / "h"))
         self.assertEqual(st["stage"], triage.HANG_RING)
         self.assertEqual(st["hang_max_reboots"], triage.HANG_MAX_REBOOTS)
         self.assertEqual(triage.HANG_MAX_REBOOTS, 30)
-        self.assertEqual(st["result_cache"], str((self.tmp / "c.json").resolve()))
         triage.cmd_new("c", str(ring), "ex", "rr", None, None, None, None, None, None,
                        -1, 0, True, job_dir_arg=str(self.tmp / "c"))
         self.assertEqual(triage.load_job(str(self.tmp / "c"))["stage"], "MERGE")
 
-    def test_the_command_is_hang_ring_over_the_ring_with_the_cache(self):
+    def test_the_command_is_hang_ring_over_the_ring(self):
         _, fake = self.play(self.answer(result="no-repro"))
         cmd = fake.calls[0]
         self.assertIn("-hang-ring", cmd)
-        self.assertEqual(cmd[cmd.index("-result_cache") + 1], self.st["result_cache"])
-        self.assertEqual(cmd[cmd.index("-job_id") + 1], "j")
+        self.assertNotIn("-result_cache", cmd)
         self.assertEqual(cmd[cmd.index("-state") + 1], str(self.jdir / triage.HANG_RING_STATE))
         self.assertEqual(cmd[-1], self.st["ring_buffer"])
 
@@ -653,21 +649,17 @@ class RingHangTest(JobFixture, unittest.TestCase):
         st, _ = self.play(self.answer(result="verified", format="multi-slot", via="xcall",
                                       culprit=str(self.jdir / "culprit.syz"),
                                       bench_call="syz_IOConnectCallMethod$X_2",
-                                      async_calls=["a #1"]))
+                                      async_calls=["a #1"], verified_at=5.0, verified_boot=4.0,
+                                      calls=["o", "syz_IOConnectCallMethod$X_2"],
+                                      selectors=["syz_IOConnectCallMethod$X_2"]))
+        self.assertEqual((st["verified_at"], st["verified_boot"], st["selectors"]),
+                         (5.0, 4.0, ["syz_IOConnectCallMethod$X_2"]))
         self.assertEqual((st["bench_call"], st["async_calls"]),
                          ("syz_IOConnectCallMethod$X_2", ["a #1"]))
         self.assertEqual(st["stage"], "DONE")
         self.assertEqual(Path(st["final_culprit"]).read_text(), "culprit()\n")
         self.assertEqual(st["culprit_format"], "multi-slot")
         self.assertEqual(triage.result_path(st), st["final_culprit"])
-
-    def test_a_known_culprit_is_done_with_that_culprit(self):
-        known = self.tmp / "known.syz"
-        st, _ = self.play(self.answer(result="known-culprit", culprit=str(known),
-                                      known_culprit={"id": "abc", "job": "t1"}))
-        self.assertEqual(st["stage"], "DONE")
-        self.assertEqual(st["final_culprit"], str(known))
-        self.assertEqual(st["known_culprit"], "abc")
 
     def test_an_unverified_culprit_is_a_lead(self):
         st, _ = self.play(self.answer(result="unverified", format="syz", via="merged",
