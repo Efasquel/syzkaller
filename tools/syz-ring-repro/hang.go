@@ -48,8 +48,6 @@ import (
 	"strings"
 
 	"github.com/google/syzkaller/pkg/log"
-	"github.com/google/syzkaller/pkg/tool"
-	"github.com/google/syzkaller/prog"
 )
 
 // hangGateSig is the target signature a hang search hands its crash gate. No
@@ -74,7 +72,7 @@ func hangGate() *crashGate {
 // Hanging is set either way so the next launch knows the device is wedged until
 // the box reboots, and so the caller can tell this exit from an error.
 func (s *ddState) markHang(key string, verifying bool, at float64) {
-	s.Attempting, s.AttemptingAt = "", 0
+	s.Attempting, s.AttemptingAt, s.AttemptingKey = "", 0, ""
 	s.Verifying, s.VerifyingAt = "", 0
 	s.Hanging, s.HangingAt = key, at
 	if verifying {
@@ -87,18 +85,18 @@ func (s *ddState) markHang(key string, verifying bool, at float64) {
 // hangReproduced is the -target_hang counterpart of failHang: the subset hung,
 // which is the answer the search was asking for. Records it, saves its program
 // as hang.syz, and exits non-zero so the caller reboots. Never returns.
-func hangReproduced(state *ddState, statePath, culpritPath, key string, sub *prog.Prog, verifying bool) {
+func hangReproduced(state *ddState, statePath, culpritPath, key string, data []byte, verifying bool) {
 	state.markHang(key, verifying, gateNow())
-	saveHang(culpritPath, sub)
+	saveHang(culpritPath, data)
 	if err := saveDdState(statePath, state); err != nil {
-		tool.Failf("checkpoint: %v", err)
+		failf("checkpoint: %v", err)
 	}
 	mask, _ := strconv.ParseUint(key, 16, 64)
 	what := "the search records it as REPRODUCING"
 	if verifying {
 		what = "the culprit is VERIFIED (it hangs on its own)"
 	}
-	tool.Failf("subset %v HUNG (no result after %ds): %s.\n"+
+	failf("subset %v HUNG (no result after %ds): %s.\n"+
 		"The wedged executor holds the coverage device until the box reboots. Capture the "+
 		"stack (sudo fuzz-session.py diagnose-hang), REBOOT, and relaunch: the search "+
 		"resumes from the checkpoint.", setBits(mask), *flagProgTimeout, what)
@@ -116,10 +114,16 @@ func (s *ddState) pendingHangThisBoot() string {
 // panicked rather than hung: not a reproduction. It is memoized as a negative so
 // the search does not walk into the same panic again, and, when the gate can
 // name the bug, recorded as another bug's crash so its program is kept.
-func (s *ddState) recoverHangAttempt(key string, at float64, gate *crashGate) {
+func (s *ddState) recoverHangAttempt(key string, at float64, gate *crashGate, cacheKey string) {
 	s.Memo[key] = false
+	sig := "unknown"
 	if v, other := gate.verdict(at); v == gateOther {
 		s.noteOther(key, other, at)
+		sig = other
+	}
+	if cacheKey != "" {
+		s.recovered = append(s.recovered, recoveredProbe{cacheKey: cacheKey,
+			outcome: outcomeCrashPrefix + sig, at: at})
 	}
 	log.Logf(0, "hang target: the box went down while testing %s -- a panic, not a hang; "+
 		"not counted as a repro", key)

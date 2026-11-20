@@ -245,6 +245,50 @@ type ddState struct {
 	// reused across modes. omitempty: a crash-mode checkpoint is byte-for-byte
 	// what it was before the mode existed.
 	TargetHang bool `json:"target_hang,omitempty"`
+	// RingHash extends the identity (Kind + NUnits + ProgHash) for a reduction
+	// over a ring buffer (ringhang.go): its units are slots, or calls spread over
+	// slots, so the checkpoint belongs to that exact sequence of slot programs.
+	// Empty for every single-program reduction, so a checkpoint written by the
+	// one-slot hang triage (Kind call, no ring hash) never matches a ring stage.
+	RingHash string `json:"ring_hash,omitempty"`
+	// HungAt maps a mask that hung to the unit its probe hung in -- for a probe
+	// of several programs, the slot whose program never returned; the ones after
+	// it never ran.
+	HungAt map[string]int `json:"hung_at,omitempty"`
+	// HangMs / HangProbes are the cumulative cost of positives under
+	// -target_hang: the timeout plus everything until the next launch after the
+	// reboot (HangingAt to that launch's start), the price CleanMs is traded
+	// against. Counted when a launch finds the box rebooted since HangingAt.
+	HangMs     int64 `json:"hang_ms,omitempty"`
+	HangProbes int   `json:"hang_probes,omitempty"`
+	// AttemptingKey is the result-cache key (cache.go) of the Attempting probe,
+	// so a panic recovered on the next boot can be filed in the cache.
+	AttemptingKey string `json:"attempting_key,omitempty"`
+
+	// recovered are probes this load recovered as panics (another bug, under
+	// -target_hang), for the result cache. Not persisted.
+	recovered []recoveredProbe
+}
+
+type recoveredProbe struct {
+	cacheKey string
+	outcome  string
+	at       float64
+}
+
+func (s *ddState) setHungAt(key string, unit int) {
+	if s.HungAt == nil {
+		s.HungAt = map[string]int{}
+	}
+	s.HungAt[key] = unit
+}
+
+// meanHangMs is the average measured cost of a positive (hang + reboot), or 0.
+func (s *ddState) meanHangMs() int64 {
+	if s.HangProbes == 0 {
+		return 0
+	}
+	return s.HangMs / int64(s.HangProbes)
 }
 
 // otherCrash is one subset that panicked the box with a bug other than the
@@ -360,8 +404,14 @@ func loadDdState(path string, nUnits int, hash, kind string, gates ...*crashGate
 	if len(gates) > 0 {
 		gate = gates[0]
 	}
+	return loadDdStateRing(path, nUnits, hash, kind, "", gate)
+}
+
+// loadDdStateRing is loadDdState with a ring hash in the identity (see
+// ddState.RingHash); "" for a single-program reduction.
+func loadDdStateRing(path string, nUnits int, hash, kind, ringHash string, gate *crashGate) *ddState {
 	fresh := &ddState{Kind: kind, NUnits: nUnits, ProgHash: hash, Memo: map[string]bool{},
-		TargetHang: *flagTargetHang}
+		TargetHang: *flagTargetHang, RingHash: ringHash}
 	s := readDdState(path)
 	// A recorded kind that disagrees with a caller-asserted kind is a mismatch;
 	// an empty caller kind (emit) accepts whatever was recorded.
@@ -369,7 +419,9 @@ func loadDdState(path string, nUnits int, hash, kind string, gates ...*crashGate
 	// So is a checkpoint from the other target mode: its positives are hangs
 	// where this run wants panics, or the reverse. Emit (kind "") reads either.
 	modeClash := s != nil && kind != "" && s.TargetHang != *flagTargetHang
-	if s == nil || s.NUnits != nUnits || s.ProgHash != hash || kindClash || modeClash {
+	// And a checkpoint for another ring (or for no ring at all).
+	ringClash := s != nil && kind != "" && s.RingHash != ringHash
+	if s == nil || s.NUnits != nUnits || s.ProgHash != hash || kindClash || modeClash || ringClash {
 		if s != nil {
 			// The state path is derived from the program's directory, so pointing
 			// a stage at a second program in the same directory lands on this
@@ -391,13 +443,28 @@ func loadDdState(path string, nUnits int, hash, kind string, gates ...*crashGate
 		}
 	}
 	if s.Hanging != "" && rebootedSince(s.HangingAt) {
+		// The positive's cost: the timeout it took to declare, then everything
+		// from then to this launch (diagnosis, reboot, relaunch).
+		if s.TargetHang && s.HangingAt > 0 {
+			s.HangMs += int64(*flagProgTimeout)*1000 + max(0, int64((gateNow()-s.HangingAt)*1000))
+			s.HangProbes++
+		}
 		s.Hanging, s.HangingAt = "", 0
+	}
+	if s.HungAt == nil {
+		s.HungAt = map[string]int{}
+	}
+	for key := range s.HungAt {
+		if _, ok := s.Memo[key]; !ok {
+			delete(s.HungAt, key)
+		}
 	}
 	s.recoverAttempt(s.Attempting, s.AttemptingAt, nUnits, gate)
 	s.recoverVerify(s.Verifying, s.VerifyingAt, nUnits, gate)
 	// A lost rename leaves the pending checkpoint stranded in the temp file.
 	if tmp := readDdState(path + ".tmp"); tmp != nil && tmp.NUnits == nUnits && tmp.ProgHash == hash {
 		if newer(path+".tmp", path) {
+			s.AttemptingKey = tmp.AttemptingKey
 			s.recoverAttempt(tmp.Attempting, tmp.AttemptingAt, nUnits, gate)
 			s.recoverVerify(tmp.Verifying, tmp.VerifyingAt, nUnits, gate)
 		}
@@ -454,6 +521,8 @@ func validMask(key string, nConns int) bool {
 // -emit-culprit), except when the gate positively filters a reboot.
 func (s *ddState) recoverAttempt(key string, at float64, nConns int, gate *crashGate) {
 	s.Attempting = ""
+	cacheKey := s.AttemptingKey
+	s.AttemptingKey = ""
 	if !validMask(key, nConns) {
 		return
 	}
@@ -465,7 +534,7 @@ func (s *ddState) recoverAttempt(key string, at float64, nConns int, gate *crash
 		return
 	}
 	if s.TargetHang {
-		s.recoverHangAttempt(key, at, gate)
+		s.recoverHangAttempt(key, at, gate, cacheKey)
 		return
 	}
 	if v, other := gate.verdict(at); v == gateOther {

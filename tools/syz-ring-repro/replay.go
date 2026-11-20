@@ -222,7 +222,7 @@ func replayPass(target *prog.Target, entries []slotEntry, state *replayState,
 		if errors.Is(err, errProgHang) {
 			state.Pending, state.PendingAt, state.PendingSlot = "", 0, ""
 			state.Hanging, state.HangingAt = e.slot, gateNow()
-			saveHang(culpritPath, e.prog)
+			saveHang(culpritPath, e.prog.Serialize())
 			if serr := atomicWriteJSON(statePath, state); serr != nil {
 				tool.Failf("checkpoint: %v", serr)
 			}
