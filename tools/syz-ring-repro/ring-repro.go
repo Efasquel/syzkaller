@@ -152,13 +152,26 @@ func main() {
 		tool.Fail(err)
 	}
 
-	if *flagTargetHang {
+	if *flagTargetHang || *flagHangRing {
 		if *flagTargetSig != "" {
 			tool.Failf("-target_hang and -target_sig are exclusive: a hang job has no panic to match")
 		}
-		if !*flagMinimizeConn && !*flagMinimizeCalls {
-			tool.Failf("-target_hang only applies to -minimize-conn and -minimize-calls")
+		if !*flagMinimizeConn && !*flagMinimizeCalls && !*flagHangRing {
+			tool.Failf("-target_hang only applies to -minimize-conn, -minimize-calls and -hang-ring")
 		}
+	}
+	// Ring-hang triage takes a ring dir, like -replay-ring (ringhang.go).
+	if *flagHangKnown {
+		if err := runHangKnown(target, dir); err != nil {
+			tool.Failf("hang-known failed: %v", err)
+		}
+		return
+	}
+	if *flagHangRing {
+		if err := runHangRing(target, dir); err != nil {
+			tool.Failf("hang-ring failed: %v", err)
+		}
+		return
 	}
 
 	// Connection-minimization and offline culprit emission both take a single
