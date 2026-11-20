@@ -123,13 +123,18 @@ of every script and library in this directory, see [docs/OVERVIEW.md](docs/OVERV
   `"limits": {"reboot_on_held_device": false}` in its `campaign.json`.
 - **A program that wedges the executor while fuzzing is minimized, not just
   benched.** The campaign reads the program from `ring_buffer/executing`,
-  starts a hang triage on it alone (`triage.py --target-hang`, see
-  `README-triage.md`), reboots to free the device, and benches only the call(s)
-  that hang, under `hang:<sha1 of the program>`: in `create; set_value(9);
-  create` that is `set_value(9)`, not `create`. It costs 3-4 reboots for a
-  typical program (at most 12), plus the one that frees the device. Each program is triaged once, each item at most `max_hang_triages`
-  (3) times; past that, or when triage finds no culprit, the whole program is
-  benched as an unverified lead (`bench_hung_programs`), as before.
+  copies the ring up to it, starts a hang triage over that ring
+  (`triage.py --target-hang`, see `README-triage.md`: the hang usually needs
+  what earlier programs left behind), reboots to free the device, and benches
+  only the call(s) the hang needs, under `hang:<sha1 of the program>`: in
+  `create; set_value(9); create` that is `set_value(9)`, not `create`. It costs
+  about 4 reboots (at most 30), plus the one that frees the device. The item's
+  `hang_probe_cache.json` is shared by its hang triages: a hang one of them
+  rebooted for is not paid for again, and a ring that holds a culprit already
+  verified is benched at once, as verified, with no triage. Each program is
+  triaged once, each item at most `max_hang_triages` (3) times; past that, or
+  when triage finds no culprit, the whole program is benched as an unverified
+  lead (`bench_hung_programs`), as before.
 - **Failed boots are counted, and too many send the Mac to Recovery.** The
   power-management chip counts failed boots across resets; past a threshold
   the Mac comes up in recoveryOS with third-party kernel extensions off

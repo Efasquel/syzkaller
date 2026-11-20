@@ -55,20 +55,58 @@ campaign runs it) reboots. The third hang in a job ends it (`STUCK`, kind `hang`
 ### Minimizing a hang (`--target-hang`)
 
 A job made with `triage.py new ... --target-hang` (instead of `--target-sig`)
-minimizes toward a **hang**: the same stages, with `syz-ring-repro -target_hang`
-counting a probe that does not return within `-prog_timeout` (20 s) as
-reproducing, one that returns as not, and one that panics as a different bug. A
-hang is then progress, not an obstacle: the subset is checkpointed as a positive,
-the stack captured, the box rebooted, and the search continues past it on the next
-boot (never retried, never counted toward the three hangs above). The culprit is
-verified by hanging alone, one more reboot. Nothing hanging at all ends `STUCK`
-`no-repro` (no ring replay). The job is bounded by reboots, not hangs: after
-`HANG_MAX_REBOOTS` (12) it ends `STUCK` `hang-budget` with the smallest program it
-saw hang (`hangs/<n>.syz`). A typical program costs 3-4 reboots: per stage, one to
-find the culprit (enumeration's only positive is the answer) and one to verify it;
-a one-connection program has no connection search, only its verification. The
-campaign starts these jobs itself for a program that wedges the executor while
-fuzzing (see `README.md`).
+minimizes toward a **hang**, over the ring rather than the one program that
+wedged: the program alone did not hang in any of a real campaign's hang triages,
+because the wedge needs state the earlier programs left in the driver. The job
+has one stage, `HANG_RING`, which runs `syz-ring-repro -hang-ring <ring>` once per
+boot (`tools/syz-ring-repro/ringhang.go`). A **probe** there is an ordered list of
+ring slots, run in ring order, each as its own program, all in ONE fresh executor
+(a fresh executor per probe, not per slot); it is a positive when any program does
+not return within `-prog_timeout` (20 s), and the slot that hung is recorded. A
+positive is progress, not an obstacle: it is checkpointed, the stack captured, the
+box rebooted, and the search continues past it on the next boot (never retried,
+never counted toward the three hangs above). A probe that panics is a different
+bug.
+
+The ring is every slot up to and including the hung one (`ring_buffer/executing`,
+id=H); newer slots were queued behind it and never ran.
+
+| step | what | checkpoint |
+|---|---|---|
+| 0 | replay the whole ring as one probe. Clean: the job ends `STUCK` `no-repro`. Hang: the slot that hung is the *anchor* (H, or an earlier slot, whose successors never ran) | `slot_state.json` |
+| 1 | slot subsets that include the anchor, smallest first (k extra slots up to `-max_k`, fixed order, then ddmin); k=0 is the anchor alone. The culprit is cut after the slot its probe hung in | `slot_state.json` |
+| 2 | merge the culprit slots into one program if it has at most 64 calls, probe it, and reduce its method calls (opens/closes kept). If the merged program does not hang (merging keeps connections alive across program boundaries) or does not fit, reduce method calls **across** the slots, which stay separate programs | `merged_state.json` / `xcall_state.json` |
+| 3 | verify: the final culprit must hang again on its own, as the first probe after the reboot its last positive cost. Never answered from the cache | the stage's checkpoint |
+
+`ring_hang.json` holds the answer (`result`: `no-repro`, `known-culprit`,
+`verified`, `unverified`), the `step` in progress, the slots with their program
+hashes, and the `culprit` with its `format`: `syz` (one program) or `multi-slot`
+(sections `#slot id=N slot_XXXX.syz`, each its own program, run in order in one
+executor; as a whole the file also parses as one program, which names its syscalls
+but does not reproduce). `verified` ends the job `DONE`, `unverified` `STUCK`
+`unverified` with the culprit as a lead. Each stage checkpoint carries the ring
+hash in its identity, so a checkpoint from the old one-slot search or from another
+ring is never reused; each also records the measured cost of a positive (timeout
+plus reboot, `hang_ms`/`hang_probes`) beside the clean-probe cost, and the log
+states the projected cost of a search before it starts.
+
+**Result cache.** `new --result-cache FILE` (the campaign passes the item's
+`hang_probe_cache.json`) shares probe outcomes across the item's hang jobs, keyed
+by the content of the probe (sha256 of the program, or of the ordered list of slot
+program hashes). A hang or panic recorded by any job is reused without running the
+probe again (no reboot); a clean result is recorded but never reused by another job
+(only this job's own memo trusts it). A verified culprit is added to the cache, and
+a later ring that holds its slots in order (or the culprit itself as a slot) ends
+before step 0 with `known-culprit`.
+
+The job is bounded by reboots, not hangs: after `hang_max_reboots` (`new
+--hang-max-reboots`, default `HANG_MAX_REBOOTS` = 30) it ends `STUCK` `hang-budget`
+with the smallest program it saw hang (`hangs/<n>.syz`). A typical ring costs 4
+reboots: the ring, the slot culprit, the merged or cross-slot program, the
+verification. The campaign starts these jobs itself for a program that wedges the
+executor while fuzzing (see `README.md`). A `--target-hang` job created before
+`HANG_RING` existed keeps the old path (the merged one-program stages with
+`-target_hang`).
 
 Each `-minimize-*` stage tests subsets on the device. A subset that reproduces
 **panics the box and reboots it**, killing the driver; the stage checkpoints to
@@ -326,7 +364,9 @@ Under `triage/<name>/`:
 | `call_lead.syz` | the call stage's unverified candidate, when only the connection culprit verified |
 | `replay_state.json` / `ring/` / `ring.syz` | the ring replay's checkpoint; the preserved ring when it crashed, and its concatenation (for naming syscalls only) |
 | `hang.syz` / `hang_culprit.syz` / `hangs/<n>/` | the last program that hung; the one kept when the job ended on hangs; the stacks `diagnose-hang` captured |
-| `hangs/<n>.syz` | `--target-hang` jobs: each program that hung (the smallest is the `hang-budget` result) |
+| `hangs/<n>.syz` | `--target-hang` jobs: each program that hung (the smallest is the `hang-budget` result); a multi-slot file when the probe ran several |
+| `ring_hang.json` / `slot_state.json` / `merged_state.json` / `xcall_state.json` / `merged.syz` | `HANG_RING`: the answer and step, and the three stage checkpoints; the merged culprit slots |
+| `final_culprit.syz` / `hang_lead.syz` | `HANG_RING`: the verified culprit / the unverified one |
 | `syscalls.json` | list of syscall names to disable, from the culprit (`-emit-json`) |
 | `signatures.json` | dedup ledger: one entry per distinct panic signature |
 | `reports/` | archived panic reports |
