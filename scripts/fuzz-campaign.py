@@ -213,9 +213,12 @@ DEFAULTS = {
     # to the call(s) it needs (triage.py --target-hang, see handle_hang_outcome),
     # so a hang in `create; set_value(9); create` disables set_value(9), not
     # create. Each hang triage costs reboots (about 4, triage.HANG_MAX_REBOOTS
-    # at most), so at most this many per item; past it, and whenever triage
-    # cannot produce a verified culprit, nothing is benched (bench_hung_programs
-    # off; on, the old UNVERIFIED lead). 0 turns hang triage off. A verified
+    # at most), so at most this many per item that end WITHOUT a verified
+    # culprit: a verified one is refunded, since it benches its hang for good
+    # and only the unverified ones burn reboots for nothing. Past the cap, and
+    # whenever triage cannot produce a verified culprit, nothing is benched
+    # (bench_hung_programs off; on, the old UNVERIFIED lead). 0 turns hang
+    # triage off. A verified
     # culprit is not triaged again in later campaigns: it goes to the known-hangs
     # list and is benched at every item start (reuse_known_hangs).
     "max_hang_triages": 3,
@@ -857,7 +860,7 @@ def init_state(name):
         "exhausted_sigs": [],
         # Hang keys (hang:<sha1 of the program>) already given a hang triage, so
         # the same program is never minimized twice, and how many each item
-        # spent (max_hang_triages).
+        # spent against max_hang_triages (a verified one is refunded).
         "hang_triaged": [], "hang_triages": {},
         # Second bugs a triage job surfaced, waiting for a job of their own, and
         # per-job bookkeeping (panics routed, bugs announced / queued).
@@ -2152,6 +2155,16 @@ def handle_hang_outcome(s, d, info):
     return False
 
 
+def refund_hang_triage(s):
+    """A hang triage that ended verified does not count against the item's
+    max_hang_triages: it benched its hang for good (and the known-hangs list
+    carries it on), so only triages that end unverified use up the cap."""
+    item = s.get("current_item") or "-"
+    n = (s.get("hang_triages") or {}).get(item, 0)
+    if n > 0:
+        s["hang_triages"][item] = n - 1
+
+
 def finish_hang_triage(s, d, st, job, cfg):
     """Bench what a finished hang triage found, under its hang key. Returns a
     short description of what was benched, for the closing log line.
@@ -2176,6 +2189,7 @@ def finish_hang_triage(s, d, st, job, cfg):
                 s, cfg, key, culprit, "minimized hang culprit, hangs alone",
                 bench_call=st.get("bench_call"), async_calls=st.get("async_calls")):
             record_known_hang(s, st, job, culprit)
+            refund_hang_triage(s)
             return "benched (verified culprit, last call)"
     if not d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
         log("  hang triage %s ended %s: no verified culprit, NOT benched "

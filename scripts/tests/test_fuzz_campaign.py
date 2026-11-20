@@ -4287,6 +4287,18 @@ class HangTriageTest(unittest.TestCase):
         self.s["hang_triaged"] = [fc.hung_program(self.s, self.info)[0]]
         self.fallback("a second triage of the same hang")
 
+    def test_a_verified_triage_does_not_use_up_the_cap(self):
+        culprit = self.dir / "final_culprit.syz"
+        culprit.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
+        self.finish({"stage": "DONE", "final_culprit": str(culprit)},
+                    ["syz_IOConnectCallMethod$Foo_9"])
+        self.assertEqual(self.s["hang_triages"], {"i1": 0})
+
+    def test_an_unverified_triage_uses_up_the_cap(self):
+        self.finish({"stage": "STUCK", "stuck_kind": "no-repro"},
+                    ["syz_IOConnectCallMethod$Foo_9"])
+        self.assertEqual(self.s["hang_triages"], {"i1": 1})
+
     def test_the_per_item_cap_falls_back_to_benching_the_program(self):
         self.s["hang_triages"] = {"i1": self.d["max_hang_triages"]}
         self.fallback("a triage past max_hang_triages")
