@@ -82,8 +82,8 @@ id=H); newer slots were queued behind it and never ran.
 | 3 | verify: the final culprit must hang again on its own, as the first probe after the reboot its last positive cost. Never answered from the cache | the stage's checkpoint |
 | last | prune: remove, to a fixpoint, every non-method call that produces resources no remaining call references (any producer, not only opens; one referenced by a close stays). Pure dead code -- calls name handles by reference, so no remaining call changes connection -- hence no probe; if a kept call names a handle by literal value, nothing is removed. The verified program is kept as `culprit_unpruned.syz` | -- |
 
-`ring_hang.json` holds the answer (`result`: `no-repro`, `known-culprit`,
-`verified`, `unverified`), the `step` in progress, the slots with their program
+`ring_hang.json` holds the answer (`result`: `no-repro`, `verified`,
+`unverified`), the `step` in progress, the slots with their program
 hashes, and the `culprit` with its `format`: `syz` (one program) or `multi-slot`
 (sections `#slot id=N slot_XXXX.syz`, each its own program, run in order in one
 executor; as a whole the file also parses as one program, which names its syscalls
@@ -98,14 +98,12 @@ ring is never reused; each also records the measured cost of a positive (timeout
 plus reboot, `hang_ms`/`hang_probes`) beside the clean-probe cost, and the log
 states the projected cost of a search before it starts.
 
-**Result cache.** `new --result-cache FILE` (the campaign passes the item's
-`hang_probe_cache.json`) shares probe outcomes across the item's hang jobs, keyed
-by the content of the probe (sha256 of the program, or of the ordered list of slot
-program hashes). A hang or panic recorded by any job is reused without running the
-probe again (no reboot); a clean result is recorded but never reused by another job
-(only this job's own memo trusts it). A verified culprit is added to the cache, and
-a later ring that holds its slots in order (or the culprit itself as a slot) ends
-before step 0 with `known-culprit`.
+Nothing is shared between jobs: each job's memo (the stage checkpoints) is what
+survives its reboots. Within a job, the cross-slot stage does not re-run its full
+set, which is exactly the slot culprit step 1 already saw hang. `ring_hang.json`
+also records when the culprit was verified (`verified_at`, `verified_boot`) and its
+call-name and method sequences (`calls`, `selectors`): what the campaign's
+known-hangs list keeps (`README.md`).
 
 The job is bounded by reboots, not hangs: after `hang_max_reboots` (`new
 --hang-max-reboots`, default `HANG_MAX_REBOOTS` = 30) it ends `STUCK` `hang-budget`

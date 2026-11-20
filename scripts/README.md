@@ -133,13 +133,26 @@ of every script and library in this directory, see [docs/OVERVIEW.md](docs/OVERV
   that is `set_value(9)`, not `create`. A culprit with `(async)` calls is
   benched the same way, with a warning. A later hang whose culprit ends in
   another call benches that one in turn. It costs
-  about 4 reboots (at most 30), plus the one that frees the device. The item's
-  `hang_probe_cache.json` is shared by its hang triages: a hang one of them
-  rebooted for is not paid for again, and a ring that holds a culprit already
-  verified is benched at once, as verified, with no triage. Each program is
+  about 4 reboots (at most 30), plus the one that frees the device. Each program is
   triaged once, each item at most `max_hang_triages` (3) times; past that, or
   when triage finds no culprit, the whole program is benched as an unverified
   lead (`bench_hung_programs`), as before.
+- **Verified hang culprits carry across campaigns.** A hang triage that ends
+  verified adds its culprit to `bugs/known_hangs.json` (beside the bug
+  inventory, which outlives campaigns for the same reason; the pruned program
+  is copied to `bugs/known_hangs/<id>.syz`). An entry holds the kext, the
+  culprit's syscall set, call sequence and selector sequence, its `bench_call`,
+  when and on which boot it was verified, an async warning flag, and every
+  campaign/item/job that found it; the same culprit found again (same
+  `bench_call` and call sequence) adds a source instead of an entry. Before an
+  item starts fuzzing, every known hang whose `bench_call` the item's config
+  enables is benched as a verified HARD selector under `hang-known:<id>`, logged
+  in `campaign.log`, listed by `quarantine` and counted in `status` ("known
+  hangs"). A campaign opts out with `"reuse_known_hangs": false` in its
+  `defaults` (`new --no-reuse-known-hangs`); it is on by default, unlike
+  `reuse_known_culprits`, because every hang costs a reboot. Matching a new
+  hang's programs against stored ones is not done: the fuzzer reaches the same
+  bug through different bytes.
 - **Failed boots are counted, and too many send the Mac to Recovery.** The
   power-management chip counts failed boots across resets; past a threshold
   the Mac comes up in recoveryOS with third-party kernel extensions off
