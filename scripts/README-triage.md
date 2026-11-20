@@ -66,7 +66,10 @@ not return within `-prog_timeout` (20 s), and the slot that hung is recorded. A
 positive is progress, not an obstacle: it is checkpointed, the stack captured, the
 box rebooted, and the search continues past it on the next boot (never retried,
 never counted toward the three hangs above). A probe that panics is a different
-bug.
+bug. Each probe's executor runs in a scratch dir of its own (under `-probe_dir`,
+default the system temp dir), removed when the probe ends: the Darwin executor
+leaves a `syzkaller.XXXXXX` dir in its cwd for every process it starts, ~15 per
+probe.
 
 The ring is every slot up to and including the hung one (`ring_buffer/executing`,
 id=H); newer slots were queued behind it and never ran.
@@ -77,14 +80,19 @@ id=H); newer slots were queued behind it and never ran.
 | 1 | slot subsets that include the anchor, smallest first (k extra slots up to `-max_k`, fixed order, then ddmin); k=0 is the anchor alone. The culprit is cut after the slot its probe hung in | `slot_state.json` |
 | 2 | merge the culprit slots into one program if it has at most 64 calls, probe it, and reduce its method calls (opens/closes kept). If the merged program does not hang (merging keeps connections alive across program boundaries) or does not fit, reduce method calls **across** the slots, which stay separate programs | `merged_state.json` / `xcall_state.json` |
 | 3 | verify: the final culprit must hang again on its own, as the first probe after the reboot its last positive cost. Never answered from the cache | the stage's checkpoint |
+| last | prune: remove, to a fixpoint, every non-method call that produces resources no remaining call references (any producer, not only opens; one referenced by a close stays). Pure dead code -- calls name handles by reference, so no remaining call changes connection -- hence no probe; if a kept call names a handle by literal value, nothing is removed. The verified program is kept as `culprit_unpruned.syz` | -- |
 
 `ring_hang.json` holds the answer (`result`: `no-repro`, `known-culprit`,
 `verified`, `unverified`), the `step` in progress, the slots with their program
 hashes, and the `culprit` with its `format`: `syz` (one program) or `multi-slot`
 (sections `#slot id=N slot_XXXX.syz`, each its own program, run in order in one
 executor; as a whole the file also parses as one program, which names its syscalls
-but does not reproduce). `verified` ends the job `DONE`, `unverified` `STUCK`
-`unverified` with the culprit as a lead. Each stage checkpoint carries the ring
+but does not reproduce). `bench_call` is the culprit's last method/trap call, the
+one the campaign benches (in a 1-minimal culprit run in order, every call after
+the one that blocks would have been removed, so the last call is the one that
+hangs), with `async_calls` (which break that reasoning) and `after_bench` (closes
+after it). `verified` ends the job `DONE`, `unverified` `STUCK` `unverified` with
+the culprit as a lead. Each stage checkpoint carries the ring
 hash in its identity, so a checkpoint from the old one-slot search or from another
 ring is never reused; each also records the measured cost of a positive (timeout
 plus reboot, `hang_ms`/`hang_probes`) beside the clean-probe cost, and the log
@@ -366,7 +374,8 @@ Under `triage/<name>/`:
 | `hang.syz` / `hang_culprit.syz` / `hangs/<n>/` | the last program that hung; the one kept when the job ended on hangs; the stacks `diagnose-hang` captured |
 | `hangs/<n>.syz` | `--target-hang` jobs: each program that hung (the smallest is the `hang-budget` result); a multi-slot file when the probe ran several |
 | `ring_hang.json` / `slot_state.json` / `merged_state.json` / `xcall_state.json` / `merged.syz` | `HANG_RING`: the answer and step, and the three stage checkpoints; the merged culprit slots |
-| `final_culprit.syz` / `hang_lead.syz` | `HANG_RING`: the verified culprit / the unverified one |
+| `final_culprit.syz` / `hang_lead.syz` | `HANG_RING`: the verified culprit / the unverified one (dead producers pruned) |
+| `culprit_unpruned.syz` | `HANG_RING`: the culprit as verified, before pruning, when pruning removed something |
 | `syscalls.json` | list of syscall names to disable, from the culprit (`-emit-json`) |
 | `signatures.json` | dedup ledger: one entry per distinct panic signature |
 | `reports/` | archived panic reports |

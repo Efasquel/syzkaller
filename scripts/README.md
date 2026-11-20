@@ -126,8 +126,13 @@ of every script and library in this directory, see [docs/OVERVIEW.md](docs/OVERV
   copies the ring up to it, starts a hang triage over that ring
   (`triage.py --target-hang`, see `README-triage.md`: the hang usually needs
   what earlier programs left behind), reboots to free the device, and benches
-  only the call(s) the hang needs, under `hang:<sha1 of the program>`: in
-  `create; set_value(9); create` that is `set_value(9)`, not `create`. It costs
+  only the call that hangs, under `hang:<sha1 of the program>`: the verified
+  culprit's LAST call, as one HARD selector (every call after the blocking one
+  would have been minimized away; the earlier calls only set up state and carry
+  most of the coverage, so they stay enabled). In `create; set_value(9); create`
+  that is `set_value(9)`, not `create`. A culprit with `(async)` calls is
+  benched the same way, with a warning. A later hang whose culprit ends in
+  another call benches that one in turn. It costs
   about 4 reboots (at most 30), plus the one that frees the device. The item's
   `hang_probe_cache.json` is shared by its hang triages: a hang one of them
   rebooted for is not paid for again, and a ring that holds a culprit already

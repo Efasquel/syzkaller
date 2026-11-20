@@ -678,12 +678,14 @@ failure, and re-running will not improve it. The job's `stuck_kind` says which:
 
 A **hang triage** (a program that wedged the executor while fuzzing, `--target-hang`,
 minimized over the ring up to it) ends differently: `DONE` benches the minimized
-culprit under `hang:<hash>` as a *verified* culprit (one selector disabled, several
-rotating); `unverified` and `hang-budget` (30 reboots spent by default) bench the
+culprit's LAST call under `hang:<hash>` as a *verified* single selector (disabled;
+the calls before it only set up state and stay enabled, and an `(async)` call in
+the culprit is logged as a warning); `unverified` and `hang-budget` (30 reboots spent by default) bench the
 smallest program seen to hang as a lead; `no-repro` (the ring, replayed as fuzzed,
 did not hang) benches the whole program as a lead, as a hang did before hang
 triage. A hang whose ring holds a culprit an earlier triage verified (the item's
-`hang_probe_cache.json`) is benched with that culprit directly, without a triage.
+`hang_probe_cache.json`) is benched by that culprit's last call directly, without a
+triage.
 
 When the connection culprit was verified but the call stage cannot reduce it, the job
 still ends `DONE`, with the connection culprit as the reproducer.
