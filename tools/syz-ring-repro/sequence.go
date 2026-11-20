@@ -29,8 +29,11 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -92,6 +95,30 @@ func runProgramOnce(target *prog.Target, p *prog.Prog) error {
 	return err
 }
 
+// flagProbeDir is where each probe's scratch working directory is made.
+var flagProbeDir = flag.String("probe_dir", "", "parent of the scratch working directory each probe's "+
+	"executor runs in (created per probe, removed after it). The executor makes a syzkaller.XXXXXX "+
+	"dir in its cwd for every process it starts (~15 per probe, machine check included) and on "+
+	"Darwin never removes them. Default: the system temp dir, never the job dir")
+
+// withProbeScratch runs fn with a fresh scratch directory for the executor's
+// cwd and removes it afterwards, whatever fn returned -- including after a hang,
+// when the wedged child may still have its cwd there (removing it is fine; the
+// child is stuck in the kernel). Nothing a probe's executor creates outlives the
+// probe, and none of it lands in the job dir.
+func withProbeScratch(fn func(dir string) (seqResult, error)) (seqResult, error) {
+	dir, err := os.MkdirTemp(*flagProbeDir, "syz-ring-repro-probe-")
+	if err != nil {
+		return seqResult{Hung: -1}, fmt.Errorf("probe scratch dir: %w", err)
+	}
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			log.Logf(0, "  (could not remove probe scratch %s: %v)", dir, err)
+		}
+	}()
+	return fn(dir)
+}
+
 func runSequenceLocal(target *prog.Target, progs []*prog.Prog) (seqResult, error) {
 	sandbox, err := flatrpc.SandboxToFlags(*flagSandbox)
 	if err != nil {
@@ -101,14 +128,38 @@ func runSequenceLocal(target *prog.Target, progs []*prog.Prog) (seqResult, error
 	if *flagDebug {
 		env |= flatrpc.ExecEnvDebug
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	src := newSeqSource(progs, flatrpc.ExecOpts{
 		EnvFlags:   env,
 		ExecFlags:  flatrpc.ExecFlagThreaded | flatrpc.ExecFlagDedupCover,
 		SandboxArg: int64(*flagSandboxArg),
 	})
-	cfg := &rpcserver.LocalConfig{
+	executor := resolveExecutor()
+	return withProbeScratch(func(dir string) (seqResult, error) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg, err := probeConfig(target, src, sandbox, executor, dir)
+		if err != nil {
+			return seqResult{Hung: -1}, err
+		}
+		errc := make(chan error, 1)
+		go func() { errc <- rpcserver.RunLocal(ctx, cfg) }()
+		return driveSequence(src, errc, cancel, progTimeout(), startupTimeout(), teardownGrace)
+	})
+}
+
+// probeConfig is the RunLocal config of one probe: its executor runs in dir.
+// The executor path is made absolute, since exec resolves a relative path
+// against the command's Dir, which is now the scratch dir.
+func probeConfig(target *prog.Target, src *seqSource, sandbox flatrpc.ExecEnv, executor,
+	dir string) (*rpcserver.LocalConfig, error) {
+	if strings.ContainsRune(executor, filepath.Separator) {
+		abs, err := filepath.Abs(executor)
+		if err != nil {
+			return nil, err
+		}
+		executor = abs
+	}
+	return &rpcserver.LocalConfig{
 		Config: rpcserver.Config{
 			Config: vminfo.Config{
 				Target:     target,
@@ -124,14 +175,12 @@ func runSequenceLocal(target *prog.Target, progs []*prog.Prog) (seqResult, error
 			KcovDevice: *flagKcovDevice,
 			KextID:     *flagKextID,
 		},
-		Executor:         resolveExecutor(),
+		Executor:         executor,
+		Dir:              dir,
 		HandleInterrupts: true,
 		MachineChecked:   src.machineChecked,
 		OutputWriter:     os.Stderr,
-	}
-	errc := make(chan error, 1)
-	go func() { errc <- rpcserver.RunLocal(ctx, cfg) }()
-	return driveSequence(src, errc, cancel, progTimeout(), startupTimeout(), teardownGrace)
+	}, nil
 }
 
 const (
