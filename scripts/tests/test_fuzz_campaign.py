@@ -428,7 +428,7 @@ class TriageOutcomeTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def advance(self, st, selectors=("syz_IOConnectCallMethod$Foo_5",)):
+    def advance(self, st, selectors=("syz_IOConnectCallMethod$Foo_5",), **opts):
         runs = []
         with mock.patch.object(fc, "STATE_DIR", self.dir / "state"), \
              mock.patch.object(fc, "triage", lambda *a, **k: runs.append(a) or (0, "")), \
@@ -438,7 +438,7 @@ class TriageOutcomeTest(unittest.TestCase):
              mock.patch.object(fc, "attribute_bug", lambda *a, **k: None), \
              mock.patch.object(fc, "culprit_sequence", lambda c: list(selectors)), \
              mock.patch.object(fc, "save_state", lambda st: None):
-            fc.advance_triage(self.s, dict(fc.DEFAULTS))
+            fc.advance_triage(self.s, dict(fc.DEFAULTS, **opts))
         return runs
 
     def disabled(self):
@@ -462,11 +462,19 @@ class TriageOutcomeTest(unittest.TestCase):
         self.assertEqual(self.s["exhausted_why"], {"SIG1": "ring-only"})
         self.assertEqual(self.disabled(), [])
 
-    def test_a_hang_benches_the_hung_program_under_its_own_key(self):
+    def test_a_hang_in_crash_triage_benches_nothing_by_default(self):
         hung = self.dir / "hang_culprit.syz"
         hung.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
         self.advance({"stage": "STUCK", "stuck_kind": "hang", "hang_culprit": str(hung)},
                      selectors=["syz_IOConnectCallMethod$Foo_9"])
+        self.assertEqual(self.disabled(), [])     # unverified: never benched
+        self.assertEqual(self.s["exhausted_why"], {"SIG1": "hang"})
+
+    def test_a_hang_benches_the_hung_program_under_its_own_key(self):
+        hung = self.dir / "hang_culprit.syz"
+        hung.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
+        self.advance({"stage": "STUCK", "stuck_kind": "hang", "hang_culprit": str(hung)},
+                     selectors=["syz_IOConnectCallMethod$Foo_9"], bench_hung_programs=True)
         self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
         with mock.patch.object(fc, "STATE_DIR", self.dir / "state"):
             cat = fc.load_qstate(str(self.cfg))["catalog"]
@@ -4261,7 +4269,15 @@ class HangTriageTest(unittest.TestCase):
         self.assertFalse(self.hang(), why)
         self.assertEqual(self.s["phase"], "fuzzing")
         self.assertEqual(self.calls, [])
-        # the stopgap: the whole program as an UNVERIFIED lead -> a SOFT group
+        # no verified culprit: nothing benched
+        self.assertEqual(self.s["incidents"][-1]["decision"], "not benched")
+        self.assertEqual(self.disabled(), [])
+        self.assertEqual(self.catalog(), {})
+        # bench_hung_programs restores the stopgap: the whole program as an
+        # UNVERIFIED lead -> a SOFT group
+        self.d["bench_hung_programs"] = True
+        self.s["incidents"].append({"kind": "hang"})
+        self.assertFalse(self.hang(), why)
         key = self.s["incidents"][-1]["decision"].split()[-1]
         rec = self.catalog()[key]
         self.assertEqual(rec["disposition"], fc.qm.ROTATING)
@@ -4281,6 +4297,10 @@ class HangTriageTest(unittest.TestCase):
 
     def test_a_triage_that_cannot_start_falls_back(self):
         with mock.patch.object(fc, "triage", lambda *a, **k: (1, "boom")):
+            self.assertFalse(self.hang())
+            self.assertEqual(self.s["incidents"][-1]["decision"], "not benched")
+            self.d["bench_hung_programs"] = True
+            self.s["incidents"].append({"kind": "hang"})
             self.assertFalse(self.hang())
         self.assertIn("benched lead", self.s["incidents"][-1]["decision"])
 
@@ -4360,7 +4380,20 @@ class HangTriageTest(unittest.TestCase):
                     ["syz_IOConnectCallMethod$Foo_9"] * 2)
         self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
 
+    def test_an_unverified_end_benches_nothing_by_default(self):
+        small = self.dir / "small.syz"
+        small.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
+        for st in ({"stage": "STUCK", "stuck_kind": "no-repro"},
+                   {"stage": "STUCK", "stuck_kind": "unverified", "conn_culprit": str(small)},
+                   {"stage": "STUCK", "stuck_kind": "hang-budget", "hang_culprit": str(small)}):
+            self.s["hang_triaged"], self.s["hang_triages"] = [], {}
+            self.s["incidents"].append({"kind": "hang"})
+            self.finish(st, ["syz_IOConnectCallMethod$Foo_9"])
+            self.assertEqual(self.disabled(), [], st["stuck_kind"])
+            self.assertEqual(self.catalog(), {}, st["stuck_kind"])
+
     def test_nothing_hanging_benches_the_whole_program(self):
+        self.d["bench_hung_programs"] = True
         key = self.finish({"stage": "STUCK", "stuck_kind": "no-repro"},
                           ["syz_IOConnectCallMethod$Foo_1", "syz_IOConnectCallMethod$Foo_9"])
         rec = self.catalog()[key]
@@ -4369,6 +4402,7 @@ class HangTriageTest(unittest.TestCase):
         self.assertEqual(Path(rec["leads"][-1]["source"]).read_text(), self.PROG)
 
     def test_a_spent_reboot_budget_benches_the_smallest_hang_as_a_lead(self):
+        self.d["bench_hung_programs"] = True
         small = self.dir / "small.syz"
         small.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
         key = self.finish({"stage": "STUCK", "stuck_kind": "hang-budget",

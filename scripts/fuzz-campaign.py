@@ -200,16 +200,22 @@ DEFAULTS = {
     # How often that check runs while fuzzing (one `ps`, cheap), independently
     # of poll_seconds. Worst-case detection: exec_stuck + stuck_check seconds.
     "stuck_check_seconds": 30,
-    # Bench the program that wedged the executor (an UNVERIFIED lead, see
-    # bench_hung_program) so one hang does not recur all run long.
-    "bench_hung_programs": True,
+    # Bench a hang on UNVERIFIED evidence: the whole hung program when hang
+    # triage cannot run or finds nothing, the smallest program seen to hang when
+    # triage ends unverified or out of reboots, and the program a crash triage
+    # kept hanging on. Off: a hang that is not verified may be a probe error or
+    # a culprit the ring no longer holds, and benching it would disable calls on
+    # no proof. Only a verified hang culprit is benched (its last call, HARD),
+    # and the known-hangs list carries it to later items. On restores the old
+    # stopgap.
+    "bench_hung_programs": False,
     # Before benching it, minimize the hang over the ring up to the hung program
     # to the call(s) it needs (triage.py --target-hang, see handle_hang_outcome),
     # so a hang in `create; set_value(9); create` disables set_value(9), not
     # create. Each hang triage costs reboots (about 4, triage.HANG_MAX_REBOOTS
     # at most), so at most this many per item; past it, and whenever triage
-    # cannot produce a culprit, the whole program is benched as an UNVERIFIED
-    # lead (bench_hung_programs) as before. 0 turns hang triage off. A verified
+    # cannot produce a verified culprit, nothing is benched (bench_hung_programs
+    # off; on, the old UNVERIFIED lead). 0 turns hang triage off. A verified
     # culprit is not triaged again in later campaigns: it goes to the known-hangs
     # list and is benched at every item start (reuse_known_hangs).
     "max_hang_triages": 3,
@@ -2119,8 +2125,8 @@ def handle_hang_outcome(s, d, info):
     to the call(s) the hang needs and benches only those (finish_hang_triage).
     When it cannot -- the ring does not name the program, the program was
     triaged before, the item's max_hang_triages are spent, or the job cannot
-    start -- the whole program is benched as an UNVERIFIED lead
-    (bench_hung_programs), the stopgap it was."""
+    start -- nothing is benched, unless bench_hung_programs asks for the old
+    stopgap (the whole program as an UNVERIFIED lead)."""
     inc = s["incidents"][-1] if s.get("incidents") else {}
     if inc.get("kind") != "hang":
         inc = {}
@@ -2137,6 +2143,7 @@ def handle_hang_outcome(s, d, info):
         why = "the triage job could not start"
     log("hang %s: not triaged: %s" % (key, why))
     if not d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
+        log("hang %s: NOT benched: no verified culprit (bench_hung_programs off)" % key)
         inc["decision"] = "not benched"
         return False
     ok = bench_lead_program(s, s.get("current_config"), key, prog,
@@ -2152,12 +2159,13 @@ def finish_hang_triage(s, d, st, job, cfg):
       DONE         the minimized culprit, re-checked to hang alone: its LAST call
                    benched as a VERIFIED single selector (HARD), see
                    bench_hang_culprit.
-      unverified   a subset hung during the search but not again alone; its
-                   program is still far narrower than the whole: a lead.
-      hang-budget  the reboot budget ran out; the smallest program seen to hang
-                   is a lead.
-      anything else (nothing hung, or no culprit file): the whole program, as
-                   bench_hung_program would have, when bench_hung_programs."""
+    Anything short of DONE benches nothing: a hang that does not reproduce may
+    be a probe error or a culprit the staged ring does not hold. Only with
+    bench_hung_programs (off by default) does it bench, as UNVERIFIED leads:
+      unverified   the smallest subset seen to hang during the search;
+      hang-budget  the smallest program seen to hang before the reboot budget
+                   ran out;
+      anything else (nothing hung, or no culprit file): the whole program."""
     key = s.get("triage_bug_sig")
     whole = s.get("triage_hang_program")
     stage = (st or {}).get("stage")
@@ -2169,7 +2177,11 @@ def finish_hang_triage(s, d, st, job, cfg):
                 bench_call=st.get("bench_call"), async_calls=st.get("async_calls")):
             record_known_hang(s, st, job, culprit)
             return "benched (verified culprit, last call)"
-    elif kind in ("unverified", "hang-budget"):
+    if not d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
+        log("  hang triage %s ended %s: no verified culprit, NOT benched "
+            "(bench_hung_programs off)" % (job_label(job), kind or stage))
+        return "not benched (no verified culprit)"
+    if kind in ("unverified", "hang-budget"):
         lead = st.get("conn_culprit") if kind == "unverified" else st.get("hang_culprit")
         if lead and Path(lead).exists() and bench_lead_program(
                 s, cfg, key, lead, "smallest program seen to hang in triage (%s)" % kind):
@@ -2177,7 +2189,6 @@ def finish_hang_triage(s, d, st, job, cfg):
     log("  hang triage %s gave no culprit (%s); falling back to the whole program"
         % (job_label(job), stage if stage == "DONE" else kind))
     if (whole and Path(whole).exists() and cfg
-            and d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"])
             and bench_lead_program(s, cfg, key, whole, "wedged the executor during "
                                    "fuzzing; triage could not minimize it")):
         return "benched (whole program, UNVERIFIED)"
@@ -2452,8 +2463,11 @@ def advance_triage(s, d):
         # is in hang_triaged, which is what keeps it from a second triage).
         hang_result = finish_hang_triage(s, d, st, job, cfg)
     elif kind in tri.NO_CULPRIT_KINDS or kind == "hang":
-        if kind == "hang":
+        if kind == "hang" and d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
             bench_hang(s, job, cfg, st.get("hang_culprit"))
+        elif kind == "hang":
+            log("  the search kept hanging; NOT benching the hung program "
+                "(unverified; bench_hung_programs off)")
         else:
             log("  NOT benching: there is no culprit smaller than the whole ring")
         if sig and sig not in s.setdefault("exhausted_sigs", []):

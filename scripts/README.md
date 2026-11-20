@@ -134,9 +134,14 @@ of every script and library in this directory, see [docs/OVERVIEW.md](docs/OVERV
   benched the same way, with a warning. A later hang whose culprit ends in
   another call benches that one in turn. It costs
   about 4 reboots (at most 30), plus the one that frees the device. Each program is
-  triaged once, each item at most `max_hang_triages` (3) times; past that, or
-  when triage finds no culprit, the whole program is benched as an unverified
-  lead (`bench_hung_programs`), as before.
+  triaged once, each item at most `max_hang_triages` (3) times. **A hang
+  without a verified culprit benches nothing**: past the cap, when triage
+  cannot start, or when it ends unverified, out of reboots or with no repro,
+  the hang may be a probe error or a culprit the ring no longer holds, and
+  benching it would disable calls on no proof. The same goes for a crash
+  triage whose search kept hanging. `bench_hung_programs: true` restores the
+  old stopgap (the smallest program seen to hang, else the whole program, as
+  an unverified lead).
 - **Verified hang culprits carry across campaigns.** A hang triage that ends
   verified adds its culprit to `bugs/known_hangs.json` (beside the bug
   inventory, which outlives campaigns for the same reason; the pruned program
