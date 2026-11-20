@@ -72,11 +72,12 @@ func hangGate() *crashGate {
 // Hanging is set either way so the next launch knows the device is wedged until
 // the box reboots, and so the caller can tell this exit from an error.
 func (s *ddState) markHang(key string, verifying bool, at float64) {
-	s.Attempting, s.AttemptingAt, s.AttemptingKey = "", 0, ""
+	s.Attempting, s.AttemptingAt = "", 0
 	s.Verifying, s.VerifyingAt = "", 0
 	s.Hanging, s.HangingAt = key, at
 	if verifying {
 		s.VerifiedCrash = key
+		s.VerifiedAt, s.VerifiedBoot = at, bootEpoch()
 	} else {
 		s.Memo[key] = true
 	}
@@ -114,16 +115,10 @@ func (s *ddState) pendingHangThisBoot() string {
 // panicked rather than hung: not a reproduction. It is memoized as a negative so
 // the search does not walk into the same panic again, and, when the gate can
 // name the bug, recorded as another bug's crash so its program is kept.
-func (s *ddState) recoverHangAttempt(key string, at float64, gate *crashGate, cacheKey string) {
+func (s *ddState) recoverHangAttempt(key string, at float64, gate *crashGate) {
 	s.Memo[key] = false
-	sig := "unknown"
 	if v, other := gate.verdict(at); v == gateOther {
 		s.noteOther(key, other, at)
-		sig = other
-	}
-	if cacheKey != "" {
-		s.recovered = append(s.recovered, recoveredProbe{cacheKey: cacheKey,
-			outcome: outcomeCrashPrefix + sig, at: at})
 	}
 	log.Logf(0, "hang target: the box went down while testing %s -- a panic, not a hang; "+
 		"not counted as a repro", key)

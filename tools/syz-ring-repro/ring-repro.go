@@ -161,12 +161,6 @@ func main() {
 		}
 	}
 	// Ring-hang triage takes a ring dir, like -replay-ring (ringhang.go).
-	if *flagHangKnown {
-		if err := runHangKnown(target, dir); err != nil {
-			tool.Failf("hang-known failed: %v", err)
-		}
-		return
-	}
 	if *flagHangRing {
 		if err := runHangRing(target, dir); err != nil {
 			tool.Failf("hang-ring failed: %v", err)

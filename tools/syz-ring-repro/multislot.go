@@ -103,10 +103,9 @@ func parseMultiSlot(target *prog.Target, data []byte) ([]seqItem, error) {
 	return items, nil
 }
 
-// probeKey is the result-cache key of a probe (cache.go): the sha256 of the
-// serialized program for a one-program probe, and for several, the sha256 of
-// the ordered list of their progHash -- content-addressed, so the same programs
-// in the same order are the same probe in any job.
+// probeKey identifies a probe by content: the sha256 of the serialized program
+// for a one-program probe, and for several, the sha256 of the ordered list of
+// their progHash -- the same programs in the same order are the same probe.
 func probeKey(progs []*prog.Prog) string {
 	switch len(progs) {
 	case 0:
@@ -119,11 +118,6 @@ func probeKey(progs []*prog.Prog) string {
 	for i, p := range progs {
 		hashes[i] = progHash(p)
 	}
-	return seqKey(hashes)
-}
-
-// seqKey hashes an ordered list of program hashes.
-func seqKey(hashes []string) string {
 	sum := sha256.Sum256([]byte(strings.Join(hashes, "\n")))
 	return hex.EncodeToString(sum[:])
 }
