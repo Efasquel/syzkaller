@@ -167,6 +167,10 @@ type stageResult struct {
 	// noRepro: the reduction's search probed the full set first and it did not
 	// reproduce (only reductions with a custom search can say so).
 	noRepro bool
+	// verifiedAt / verifiedBoot: when and on which boot a -target_hang culprit
+	// hung on its own (ddState.VerifiedAt/VerifiedBoot).
+	verifiedAt   float64
+	verifiedBoot float64
 }
 
 // minimize searches the reduction on device for the smallest subset of units
@@ -203,12 +207,6 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 	state := loadDdStateRing(statePath, red.n, hash, red.label, red.ringHash, gate)
 	logDdState(state)
 	logPlan(state, red)
-	cache := activeCache()
-	// Panics recovered from the checkpoint go to the shared cache, so another job
-	// does not walk into the same one (a reboot) again.
-	for _, rc := range state.recovered {
-		cache.record(rc.cacheKey, cacheEntry{Outcome: rc.outcome, At: rc.at})
-	}
 	if *flagTargetHang {
 		log.Logf(0, "Hang target: a subset that does not return within %ds REPRODUCES; "+
 			"each one found costs a reboot.", *flagProgTimeout)
@@ -272,25 +270,6 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 		if len(items) > 1 {
 			what = fmt.Sprintf("%d programs, %d calls, one executor", len(items), calls)
 		}
-		cacheKey := probeKey(progs)
-		// A hang or panic another job already paid a reboot for is reused: the
-		// probe is skipped and counted as observed, without a reboot. A clean
-		// result is never reused across jobs (cache.go).
-		if e := cache.positive(cacheKey); e != nil {
-			if e.Outcome == outcomeHang {
-				state.Memo[key] = true
-				if e.HungIndex != nil && *e.HungIndex >= 0 && *e.HungIndex < len(items) {
-					state.setHungAt(key, items[*e.HungIndex].unit)
-				}
-			} else {
-				state.Memo[key] = false
-				state.noteOther(key, crashSig(e.Outcome), e.At)
-			}
-			save()
-			log.Logf(0, "%s %v — %s: %s per the result cache (job %s), not re-run",
-				plural(popcount(mask), red.label), setBits(mask), what, e.Outcome, e.Job)
-			return state.Memo[key]
-		}
 		probesThisBoot++
 		probeStart := time.Now()
 		// Checkpoint the pending subset before running it: a crashing subset panics
@@ -298,7 +277,6 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 		// next boot, where it is recovered as a crash.
 		state.Attempting = key
 		state.AttemptingAt = gateNow()
-		state.AttemptingKey = cacheKey
 		save()
 		log.Logf(0, "Testing %s %v — %s ...", plural(popcount(mask), red.label), setBits(mask), what)
 		res, err := execSequence(target, progs)
@@ -313,7 +291,6 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 				data := renderItems(items[:hung+1])
 				if *flagTargetHang {
 					state.setHungAt(key, items[hung].unit)
-					cache.record(cacheKey, cacheEntry{Outcome: outcomeHang, HungIndex: &hung})
 					hangReproduced(state, statePath, culpritPath, key, data, false)
 				}
 				failHang(state, statePath, culpritPath, key, data)
@@ -331,18 +308,17 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 			}
 			// Leave the memo untouched: a subset we never managed to run must be
 			// re-probed on a later boot, not replayed as a verdict we never measured.
-			state.Attempting, state.AttemptingAt, state.AttemptingKey = "", 0, ""
+			state.Attempting, state.AttemptingAt = "", 0
 			save()
 			return false
 		}
 		execErrStreak = 0
 		// Reaching here means the subset ran and did not panic the kernel.
 		state.Memo[key] = false
-		state.Attempting, state.AttemptingAt, state.AttemptingKey = "", 0, ""
+		state.Attempting, state.AttemptingAt = "", 0
 		state.CleanMs += time.Since(probeStart).Milliseconds()
 		state.CleanProbes++
 		save()
-		cache.record(cacheKey, cacheEntry{Outcome: outcomeClean})
 		log.Logf(0, "  no %s (%s)", reproNoun(), time.Since(probeStart).Round(time.Millisecond))
 		return false
 	}
@@ -379,7 +355,8 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 	// would keep showing a pending "verifying" mask after the run has completed.
 	save()
 	return stageResult{minimal: minimal, verified: verified, exhausted: state.Exhausted,
-		tooLarge: state.CulpritTooLarge}, nil
+		tooLarge: state.CulpritTooLarge, verifiedAt: state.VerifiedAt,
+		verifiedBoot: state.VerifiedBoot}, nil
 }
 
 // logPlan states the search's worst case up front, in probes and in time: clean
@@ -426,7 +403,7 @@ const maxExecCalls = 64
 // The mask stays out of the memo; the caller counts hangs across reboots and
 // decides when a subset that keeps hanging is the answer.
 func failHang(state *ddState, statePath, culpritPath, key string, data []byte) {
-	state.Attempting, state.AttemptingAt, state.AttemptingKey = "", 0, ""
+	state.Attempting, state.AttemptingAt = "", 0
 	state.Verifying, state.VerifyingAt = "", 0
 	state.Hanging, state.HangingAt = key, gateNow()
 	saveHang(culpritPath, data)
@@ -495,7 +472,7 @@ func saveHang(culpritPath string, data []byte) {
 // The check is the same crash-as-signal trick as the search: checkpoint the mask
 // under Verifying, run it, and let the panic-reboot be the positive result. A
 // re-check that returns is a *negative* result, recorded in VerifyFailed so it
-// is attempted once and cannot loop. It never consults the result cache.
+// is attempted once and cannot loop.
 func verifyCulprit(target *prog.Target, state *ddState, statePath, culpritPath string,
 	red reduction, minimal uint64, probesThisBoot int) bool {
 	key := maskKey(minimal)

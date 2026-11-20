@@ -79,7 +79,7 @@ func newRingWorld(t *testing.T, methods int) *ringWorld {
 	keep := func(restore func()) { saved = append(saved, restore) }
 	oldExec, oldFail, oldBoot, oldClock := execSequence, failf, bootEpochSource, clockSource
 	keep(func() { execSequence, failf, bootEpochSource, clockSource = oldExec, oldFail, oldBoot, oldClock })
-	for _, f := range []*string{flagState, flagCulprit, flagResultCache, flagJobID, flagKnownCulprits} {
+	for _, f := range []*string{flagState, flagCulprit} {
 		f, v := f, *f
 		keep(func() { *f = v })
 	}
@@ -104,7 +104,6 @@ func (w *ringWorld) newJob(dir string) {
 	}
 	*flagState = filepath.Join(dir, "ring_hang.json")
 	*flagCulprit = filepath.Join(dir, "culprit.syz")
-	*flagJobID = filepath.Base(dir)
 }
 
 func (w *ringWorld) exec(_ *prog.Target, progs []*prog.Prog) (seqResult, error) {
@@ -252,8 +251,27 @@ func TestRingHangCrossSlotFallback(t *testing.T) {
 		t.Fatalf("result %q via %q format %q, want verified via xcall as multi-slot",
 			st.Result, st.Via, st.Format)
 	}
-	if got := w.probes[3]; got != "13:6" {
-		t.Errorf("step 2 probe = %q, want the merged program, clean", got)
+	want := []string{
+		"1:3 2:3 3:3 HANG", // step 0
+		"3:3",              // k=0
+		"1:3 3:3 HANG",     // k=1: A + H
+		"13:6",             // the merged program: clean
+		"1:3 :2",           // cross-slot: A's method only (the full set is not re-run)
+		":2 3:3",           // H's method only
+		"1:3 3:3 HANG",     // verification
+	}
+	if strings.Join(w.probes, "|") != strings.Join(want, "|") {
+		t.Errorf("probes:\n%s\nwant:\n%s", strings.Join(w.probes, "\n"), strings.Join(want, "\n"))
+	}
+	if w.reboots != 3 {
+		t.Errorf("%d reboots, want 3: the cross-slot full set already hung in step 1", w.reboots)
+	}
+	if st.VerifiedAt == 0 || st.VerifiedBoot == 0 {
+		t.Errorf("verification time not recorded: at %v boot %v", st.VerifiedAt, st.VerifiedBoot)
+	}
+	if strings.Join(st.Selectors, ",") != "syz_IOConnectCallMethod,syz_IOConnectCallMethod" ||
+		len(st.Calls) != 6 {
+		t.Errorf("calls %v selectors %v", st.Calls, st.Selectors)
 	}
 	data, err := os.ReadFile(st.Culprit)
 	if err != nil {
@@ -345,71 +363,6 @@ func TestRingHangReanchorsOnTheSlotThatHung(t *testing.T) {
 	}
 }
 
-// The result cache across jobs: a second job on the same ring reuses every hang
-// the first one paid a reboot for, re-runs every clean probe (clean results are
-// not trusted across jobs), and still verifies on device. Only the
-// verification reboots.
-func TestRingHangCacheReusesPositivesNotCleans(t *testing.T) {
-	w := newRingWorld(t, 1)
-	w.hangs = hangsAfterA
-	cache := filepath.Join(filepath.Dir(w.job), "hang_probe_cache.json")
-	*flagResultCache = cache
-	w.run()
-	first := w.reboots
-	// Forget the verified culprit, keep the probe results.
-	d := readCacheData(cache)
-	if len(d.Culprits) != 1 {
-		t.Fatalf("culprits recorded = %d, want 1", len(d.Culprits))
-	}
-	d.Culprits = nil
-	if err := atomicWriteJSON(cache, d); err != nil {
-		t.Fatal(err)
-	}
-	w.probes, w.reboots = nil, 0
-	w.newJob(filepath.Join(filepath.Dir(w.job), "t2"))
-	st := w.run()
-	if st.Result != ringVerified {
-		t.Fatalf("second job: %q", st.Result)
-	}
-	if w.reboots != 1 {
-		t.Errorf("second job rebooted %d times (first: %d), want 1: only verification", w.reboots, first)
-	}
-	want := []string{"3:3", "1:5", "3:5", "13:6 HANG"} // cleans re-run, then the verification
-	if strings.Join(w.probes, "|") != strings.Join(want, "|") {
-		t.Errorf("second job probes:\n%s\nwant:\n%s", strings.Join(w.probes, "\n"), strings.Join(want, "\n"))
-	}
-}
-
-// With the verified culprit in the cache, a later hang whose ring holds the
-// culprit's slots stops before step 0: "known culprit", nothing probed.
-func TestRingHangKnownCulpritFastPath(t *testing.T) {
-	w := newRingWorld(t, 1)
-	w.hangs = hangsAfterA
-	*flagResultCache = filepath.Join(filepath.Dir(w.job), "hang_probe_cache.json")
-	first := w.run()
-	w.probes = nil
-	w.newJob(filepath.Join(filepath.Dir(w.job), "t2"))
-	st := w.run()
-	if st.Result != ringKnown || st.Known == nil || st.Culprit != first.Culprit ||
-		st.BenchCall != first.BenchCall {
-		t.Fatalf("second job = %+v, want the first job's culprit as known", st)
-	}
-	if len(w.probes) != 0 {
-		t.Errorf("the fast path probed: %v", w.probes)
-	}
-	// The offline check says the same, as JSON on stdout.
-	out := captureStdout(t, func() {
-		if err := runHangKnown(w.tgt, w.ring); err != nil {
-			t.Fatal(err)
-		}
-	})
-	var got map[string]any
-	if err := json.Unmarshal([]byte(out), &got); err != nil || got["known"] != true ||
-		got["program"] != first.Culprit || got["bench_call"] != "syz_IOConnectCallMethod" {
-		t.Errorf("-hang-known printed %q", out)
-	}
-}
-
 // A checkpoint the one-slot hang triage wrote (Kind call, no ring hash) or one
 // for another ring is never reused by a ring stage.
 func TestRingStageCheckpointIdentity(t *testing.T) {
@@ -437,20 +390,4 @@ func TestRingStageCheckpointIdentity(t *testing.T) {
 	if got := loadDdState(path, 2, "p", kindCall); len(got.Memo) != 0 {
 		t.Errorf("a ring checkpoint was reused by a single-program stage: %v", got.Memo)
 	}
-}
-
-func captureStdout(t *testing.T, fn func()) string {
-	t.Helper()
-	r, wr, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := os.Stdout
-	os.Stdout = wr
-	fn()
-	os.Stdout = old
-	wr.Close()
-	data := make([]byte, 1<<16)
-	n, _ := r.Read(data)
-	return strings.TrimSpace(string(data[:n]))
 }

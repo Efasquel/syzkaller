@@ -42,25 +42,25 @@
 //	        need not hang. Checkpoint merged_state.json. If it does not hang, or
 //	        is too big, reduce method calls ACROSS the slots instead: units are
 //	        (slot, method call), probes keep the slot boundaries (separate
-//	        programs, one session), opens and closes are kept. Checkpoint
-//	        xcall_state.json. A culprit that is one program is written as .syz,
-//	        else as a multi-slot file (multislot.go).
+//	        programs, one session), opens and closes are kept. Its full set is
+//	        the slot culprit, already seen to hang in step 1, so it is not
+//	        probed again. Checkpoint xcall_state.json. A culprit that is one
+//	        program is written as .syz, else as a multi-slot file (multislot.go).
 //	step 3  verification, as the existing hang mode does it: the final culprit
-//	        must hang again, run on its own (never from the result cache); after
-//	        the reboot its last positive costs, that is the first probe of the
-//	        boot. When step 2 has nothing to reduce (no method calls, or over 64
-//	        of them), the slot culprit itself is verified.
-//
-// Before step 0, the known-culprit fast path: a VERIFIED culprit from the result
-// cache or -known_culprits whose slot programs appear in this ring as a
-// subsequence (or which is itself one of the ring's programs) ends the job at
-// once with result "known-culprit", so the caller benches that culprit.
+//	        must hang again, run on its own; after the reboot its last positive
+//	        costs, that is the first probe of the boot. When step 2 has nothing
+//	        to reduce (no method calls, or over 64 of them), the slot culprit
+//	        itself is verified.
+//	last    unused producers are pruned (prune.go) and the call to bench is
+//	        picked (benchCall).
 //
 // The answer is in -state (default <ring>/ring_hang.json, ringHangState):
-// result "no-repro" | "known-culprit" | "verified" | "unverified", the culprit
-// file and its format. Every stage file carries the ring hash in its identity,
-// so a checkpoint from the one-slot hang triage, or another ring, is never
-// reused.
+// result "no-repro" | "verified" | "unverified", the culprit file and its
+// format, the call to bench, and when the culprit was verified. Every stage
+// file carries the ring hash in its identity, so a checkpoint from the
+// one-slot hang triage, or another ring, is never reused. Nothing is shared
+// between jobs here: carrying verified culprits across campaigns is the
+// campaign's known-hangs list (fuzz-campaign.py).
 
 package main
 
@@ -85,18 +85,13 @@ var (
 		"first (no hang -> result no-repro), then searches the slots with the one that hung, then "+
 		"reduces method calls (merged into one program when it fits and still hangs, else across "+
 		"slots) and verifies after a reboot. Implies -target_hang. Writes its answer to -state "+
-		"(default <ring>/ring_hang.json) and the culprit to -culprit. Honors -result_cache, "+
-		"-known_culprits, -max_k, -prog_timeout, -confirm_cmd. See ringhang.go")
-	flagHangKnown = flag.Bool("hang-known", false, "offline: print, as one JSON line on stdout, the "+
-		"verified hang culprit from -result_cache/-known_culprits that the ring dir (slots <= the "+
-		"executing id) already holds -- {\"known\": true, \"id\": ..., \"program\": ...} -- or "+
-		"{\"known\": false}. Runs nothing on device")
+		"(default <ring>/ring_hang.json) and the culprit to -culprit. Honors -max_k, -prog_timeout, "+
+		"-confirm_cmd. See ringhang.go")
 )
 
 // Results of a -hang-ring job.
 const (
 	ringNoRepro    = "no-repro"
-	ringKnown      = "known-culprit"
 	ringVerified   = "verified"
 	ringUnverified = "unverified"
 
@@ -128,11 +123,18 @@ type ringHangState struct {
 	// SlotCulprit is the step-1 answer, as indices into Slots.
 	SlotCulprit []int `json:"slot_culprit,omitempty"`
 	// Result is final once set (see the ring* constants); empty until then.
-	Result  string        `json:"result,omitempty"`
-	Culprit string        `json:"culprit,omitempty"`
-	Format  string        `json:"format,omitempty"`
-	Via     string        `json:"via,omitempty"` // merged | xcall | slots
-	Known   *knownCulprit `json:"known_culprit,omitempty"`
+	Result  string `json:"result,omitempty"`
+	Culprit string `json:"culprit,omitempty"`
+	Format  string `json:"format,omitempty"`
+	Via     string `json:"via,omitempty"` // merged | xcall | slots
+	// VerifiedAt / VerifiedBoot: when, and on which boot, the culprit hung on
+	// its own (step 3). Set for result "verified".
+	VerifiedAt   float64 `json:"verified_at,omitempty"`
+	VerifiedBoot float64 `json:"verified_boot,omitempty"`
+	// Calls is the culprit's call-name sequence, in order across its programs;
+	// Selectors the method/trap calls among them.
+	Calls     []string `json:"calls,omitempty"`
+	Selectors []string `json:"selectors,omitempty"`
 	// Unpruned is the culprit as verified, before dead producers were removed;
 	// set only when the pass removed something.
 	Unpruned string `json:"unpruned,omitempty"`
@@ -330,6 +332,15 @@ func truncateAtHang(mask uint64, st *ddState) uint64 {
 	return mask
 }
 
+// fullKnown is the search of a stage whose full set is already known to hang
+// (it ran, as the very same probe, in an earlier stage of this job).
+func fullKnown(n int) func(pred func(uint64) bool, st *ddState) uint64 {
+	return func(pred func(uint64) bool, _ *ddState) uint64 {
+		log.Logf(0, "The full set ran, as this very probe, in the slot search and hung: not re-run.")
+		return searchCulprit(n, *flagMaxK, pred)
+	}
+}
+
 // fullFirst probes the full set (it is not known to reproduce: merging, or a
 // fresh stage, changed what runs), then searches as usual.
 func fullFirst(n int) func(pred func(uint64) bool, st *ddState) uint64 {
@@ -444,13 +455,6 @@ func runHangRing(target *prog.Target, dir string) error {
 				"coverage device is still held. Reboot, then relaunch.", name, s.Hanging)
 		}
 	}
-	if k := matchKnownCulprit(loadKnownCulprits(), slotHashes(entries)); k != nil {
-		rh.Result, rh.Known, rh.Culprit, rh.Format, rh.Step = ringKnown, k, k.Program, k.Format, "done"
-		rh.BenchCall, rh.AsyncCalls = k.BenchCall, k.AsyncCalls
-		saveRingHangState(statePath, rh)
-		logRingResult(rh)
-		return nil
-	}
 
 	stage := func(name string) (string, string) {
 		base := strings.TrimSuffix(name, "_state.json")
@@ -509,6 +513,13 @@ func runHangRing(target *prog.Target, dir string) error {
 	if red, err := xcallReduction(target, sel, rh.SlotCulprit, rh.RingHash); err != nil {
 		log.Logf(0, "Cross-slot call reduction: %v.", err)
 	} else {
+		// Its full set runs exactly the slot culprit's programs. When step 1 saw
+		// that very probe hang, it is not run (and rebooted for) again.
+		full := probeKey(itemProgs(red.probeItems(fullMask(red.n))))
+		if st := readDdState(slotState); st != nil && st.Memo[maskKey(res.minimal)] &&
+			full == probeKey(itemProgs(slotRed.probeItems(res.minimal))) {
+			red.search, red.searchProbes = fullKnown(red.n), 0
+		}
 		rh.Step = "xcall"
 		saveRingHangState(statePath, rh)
 		st, cp := stage("xcall_state.json")
@@ -551,6 +562,7 @@ func finishRing(statePath, culpritPath string, rh *ringHangState, red reduction,
 	rh.Result, rh.Via, rh.Step = ringUnverified, via, "done"
 	if res.verified {
 		rh.Result = ringVerified
+		rh.VerifiedAt, rh.VerifiedBoot = res.verifiedAt, res.verifiedBoot
 	}
 	return writeRingCulprit(statePath, culpritPath, rh, red, res.minimal, entries)
 }
@@ -580,20 +592,16 @@ func writeRingCulprit(statePath, culpritPath string, rh *ringHangState, red redu
 		rh.Format = formatMultiSlot
 	}
 	rh.BenchCall, rh.AsyncCalls, rh.AfterBench = benchCall(items)
-	saveRingHangState(statePath, rh)
-	if rh.Result == ringVerified {
-		abs, _ := filepath.Abs(culpritPath)
-		k := knownCulprit{Program: abs, Format: rh.Format, Job: jobID(), At: gateNow(),
-			BenchCall: rh.BenchCall, AsyncCalls: rh.AsyncCalls}
-		for _, i := range rh.SlotCulprit {
-			k.SlotHashes = append(k.SlotHashes, rh.Slots[i].Hash)
+	rh.Calls, rh.Selectors = nil, nil
+	for _, it := range items {
+		for _, c := range it.p.Calls {
+			rh.Calls = append(rh.Calls, c.Meta.Name)
+			if isConnectCall(c.Meta.Name) {
+				rh.Selectors = append(rh.Selectors, c.Meta.Name)
+			}
 		}
-		if len(items) == 1 {
-			k.MergedHash = progHash(items[0].p)
-		}
-		k.ID = seqKey(append(append([]string{}, k.SlotHashes...), k.MergedHash))[:12]
-		activeCache().addCulprit(k)
 	}
+	saveRingHangState(statePath, rh)
 	logRingResult(rh)
 	return nil
 }
@@ -603,9 +611,6 @@ func logRingResult(rh *ringHangState) {
 	switch rh.Result {
 	case ringNoRepro:
 		log.Logf(0, "Ring hang: NO REPRO -- the ring up to the hung program, replayed as fuzzed, did not hang.")
-	case ringKnown:
-		log.Logf(0, "Ring hang: KNOWN CULPRIT %s (from job %s) is in this ring: %s",
-			rh.Known.ID, rh.Known.Job, rh.Known.Program)
 	case ringVerified:
 		log.Logf(0, "Ring hang: VERIFIED culprit (%s, via %s): %s", rh.Format, rh.Via, rh.Culprit)
 		log.Logf(0, "  bench: %s (its last call)", rh.BenchCall)
@@ -617,23 +622,4 @@ func logRingResult(rh *ringHangState) {
 		log.Logf(0, "Ring hang: culprit NOT verified -- it hung during the search but not again on "+
 			"its own (%s, via %s): %s", rh.Format, rh.Via, rh.Culprit)
 	}
-}
-
-// runHangKnown is -hang-known: the known-culprit fast path, offline, as JSON.
-func runHangKnown(target *prog.Target, dir string) error {
-	entries, _, _, err := loadHangRing(target, dir)
-	if err != nil {
-		return err
-	}
-	out := map[string]any{"known": false}
-	if k := matchKnownCulprit(loadKnownCulprits(), slotHashes(entries)); k != nil {
-		out = map[string]any{"known": true, "id": k.ID, "program": k.Program, "format": k.Format,
-			"job": k.Job, "bench_call": k.BenchCall, "async_calls": k.AsyncCalls}
-	}
-	data, err := json.Marshal(out)
-	if err != nil {
-		return err
-	}
-	fmt.Println(string(data))
-	return nil
 }

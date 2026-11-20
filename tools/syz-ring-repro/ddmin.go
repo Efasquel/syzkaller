@@ -261,19 +261,11 @@ type ddState struct {
 	// against. Counted when a launch finds the box rebooted since HangingAt.
 	HangMs     int64 `json:"hang_ms,omitempty"`
 	HangProbes int   `json:"hang_probes,omitempty"`
-	// AttemptingKey is the result-cache key (cache.go) of the Attempting probe,
-	// so a panic recovered on the next boot can be filed in the cache.
-	AttemptingKey string `json:"attempting_key,omitempty"`
-
-	// recovered are probes this load recovered as panics (another bug, under
-	// -target_hang), for the result cache. Not persisted.
-	recovered []recoveredProbe
-}
-
-type recoveredProbe struct {
-	cacheKey string
-	outcome  string
-	at       float64
+	// VerifiedAt / VerifiedBoot are when, and on which boot, the culprit hung
+	// on its own under -target_hang (markHang with verifying): the record a
+	// verified hang culprit carries into the campaign's known-hangs list.
+	VerifiedAt   float64 `json:"verified_at,omitempty"`
+	VerifiedBoot float64 `json:"verified_boot,omitempty"`
 }
 
 func (s *ddState) setHungAt(key string, unit int) {
@@ -464,7 +456,6 @@ func loadDdStateRing(path string, nUnits int, hash, kind, ringHash string, gate 
 	// A lost rename leaves the pending checkpoint stranded in the temp file.
 	if tmp := readDdState(path + ".tmp"); tmp != nil && tmp.NUnits == nUnits && tmp.ProgHash == hash {
 		if newer(path+".tmp", path) {
-			s.AttemptingKey = tmp.AttemptingKey
 			s.recoverAttempt(tmp.Attempting, tmp.AttemptingAt, nUnits, gate)
 			s.recoverVerify(tmp.Verifying, tmp.VerifyingAt, nUnits, gate)
 		}
@@ -521,8 +512,6 @@ func validMask(key string, nConns int) bool {
 // -emit-culprit), except when the gate positively filters a reboot.
 func (s *ddState) recoverAttempt(key string, at float64, nConns int, gate *crashGate) {
 	s.Attempting = ""
-	cacheKey := s.AttemptingKey
-	s.AttemptingKey = ""
 	if !validMask(key, nConns) {
 		return
 	}
@@ -534,7 +523,7 @@ func (s *ddState) recoverAttempt(key string, at float64, nConns int, gate *crash
 		return
 	}
 	if s.TargetHang {
-		s.recoverHangAttempt(key, at, gate, cacheKey)
+		s.recoverHangAttempt(key, at, gate)
 		return
 	}
 	if v, other := gate.verdict(at); v == gateOther {
