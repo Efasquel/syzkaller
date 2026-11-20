@@ -6,6 +6,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -169,5 +171,54 @@ func TestRunProgramOnceIsAOneProgramSequence(t *testing.T) {
 	}
 	if got != 1 {
 		t.Errorf("ran %d programs, want 1", got)
+	}
+}
+
+// Every probe's executor runs in a scratch dir of its own, removed afterwards,
+// hang or not: the ~15 syzkaller.XXXXXX dirs the Darwin executor leaves per
+// probe in its cwd (one per process it starts) never reach the job dir.
+func TestProbeScratchLeavesNothingBehind(t *testing.T) {
+	job, probes := t.TempDir(), t.TempDir()
+	old := *flagProbeDir
+	t.Cleanup(func() { *flagProbeDir = old })
+	*flagProbeDir = probes
+	wd, _ := os.Getwd()
+	t.Cleanup(func() { os.Chdir(wd) })
+	if err := os.Chdir(job); err != nil {
+		t.Fatal(err)
+	}
+	for _, hang := range []bool{false, true} {
+		var used string
+		_, err := withProbeScratch(func(dir string) (seqResult, error) {
+			used = dir
+			for i := 0; i < 15; i++ {
+				if _, err := os.MkdirTemp(dir, "syzkaller."); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if hang {
+				return seqResult{Hung: 0}, errProgHang
+			}
+			return seqResult{Hung: -1}, nil
+		})
+		if hang != errors.Is(err, errProgHang) {
+			t.Fatalf("hang=%v: err %v", hang, err)
+		}
+		if filepath.Dir(used) != probes {
+			t.Errorf("scratch %s is not under -probe_dir %s", used, probes)
+		}
+	}
+	for _, d := range []string{job, probes} {
+		if left, _ := os.ReadDir(d); len(left) != 0 {
+			t.Errorf("%s still holds %d entries", d, len(left))
+		}
+	}
+	cfg, err := probeConfig(nil, newSeqSource(nil, flatrpc.ExecOpts{}), 0, "./syz-executor", probes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Dir != probes || !filepath.IsAbs(cfg.Executor) {
+		t.Errorf("probe config: dir %q executor %q, want the scratch dir and an absolute path",
+			cfg.Dir, cfg.Executor)
 	}
 }
