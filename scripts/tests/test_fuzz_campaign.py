@@ -4165,8 +4165,8 @@ class StuckExecBetweenPollsTest(unittest.TestCase):
 
 class HangTriageTest(unittest.TestCase):
     """A program that wedged the executor during fuzzing is minimized by a hang
-    triage (triage.py --target-hang) on a one-slot ring, and only the call(s)
-    that hang are benched; the whole program is the fallback."""
+    triage (triage.py --target-hang) over the ring up to it, and only the
+    call(s) the hang needs are benched; the whole program is the fallback."""
 
     PROG = ("syz_IOConnectCallMethod$Foo_1(0x0)\n"
             "syz_IOConnectCallMethod$Foo_9(0x0)\n"
@@ -4178,7 +4178,10 @@ class HangTriageTest(unittest.TestCase):
         self.cfg = write_cfg(self.dir, {"target": "darwin/arm64", "enable_syscalls": ["a"]})
         ring = self.dir / "workdir" / "ring_buffer"
         ring.mkdir(parents=True)
-        (ring / "slot_0000.syz").write_text("id=42\n" + self.PROG)
+        # Slots 40 and 41 ran before the hung program (42); 43 was queued behind it.
+        for slot, (n, body) in enumerate([(40, "a()\n"), (41, "b()\n"), (42, self.PROG),
+                                          (43, "queued()\n")]):
+            (ring / ("slot_%04d.syz" % slot)).write_text("id=%d\n%s" % (n, body))
         (ring / "executing").write_text("id=42\n")
         self.info = {"workdir": str(self.dir / "workdir")}
         self.s = fc.init_state("camp")
@@ -4206,15 +4209,20 @@ class HangTriageTest(unittest.TestCase):
         with mock.patch.object(fc, "culprit_sequence", lambda c: list(selectors)):
             return fc.handle_hang_outcome(self.s, self.d, self.info)
 
-    def test_a_hang_starts_a_hang_triage_on_a_one_slot_ring(self):
+    def test_a_hang_starts_a_hang_triage_on_the_ring_up_to_the_hung_program(self):
         self.assertTrue(self.hang())
         args = self.calls[0]
         self.assertEqual(args[0], "new")
         self.assertIn("--target-hang", args)
         self.assertNotIn("--target-sig", args)
         ring = Path(args[args.index("--ring") + 1])
-        self.assertEqual([p.name for p in ring.iterdir()], ["slot_0000.syz"])
-        self.assertEqual((ring / "slot_0000.syz").read_text(), "id=0\n" + self.PROG)
+        # Every slot that ran up to the hang, with the marker; not the queued one.
+        self.assertEqual(sorted(p.name for p in ring.iterdir()),
+                         ["executing", "slot_0000.syz", "slot_0001.syz", "slot_0002.syz"])
+        self.assertEqual((ring / "slot_0002.syz").read_text(), "id=42\n" + self.PROG)
+        self.assertEqual((ring / "executing").read_text(), "id=42\n")
+        # The item's result cache goes to the job.
+        self.assertEqual(args[args.index("--result-cache") + 1], str(fc.hang_cache_path(self.s)))
         key = self.s["triage_bug_sig"]
         import hashlib
         self.assertEqual(key, "hang:" + hashlib.sha1(self.PROG.encode()).hexdigest()[:12])
@@ -4223,6 +4231,65 @@ class HangTriageTest(unittest.TestCase):
         self.assertEqual(self.s["hang_triages"], {"i1": 1})
         self.assertEqual(self.s["incidents"][-1]["decision"], "triaging %s" % key)
         self.assertEqual(self.disabled(), [])          # nothing benched yet
+
+    def test_without_a_readable_ring_the_triage_gets_the_hung_program_alone(self):
+        prog = self.dir / "hung.syz"
+        prog.write_text(self.PROG)
+        ring = fc.stage_hang_ring(self.s, "hang:x", None, prog)
+        self.assertEqual(sorted(p.name for p in ring.iterdir()), ["executing", "slot_0000.syz"])
+        self.assertEqual((ring / "slot_0000.syz").read_text(), "id=0\n" + self.PROG)
+        self.assertEqual((ring / "executing").read_text(), "id=0\n")
+
+    def test_a_known_culprit_is_benched_as_verified_without_a_job(self):
+        culprit = self.dir / "known.syz"
+        culprit.write_text("syz_IOConnectCallMethod$Foo_9(0x0)\n")
+        seen = {}
+
+        def known(s, ring):
+            seen["ring"] = ring
+            return {"known": True, "id": "abc123", "program": str(culprit), "job": "t1"}
+        with mock.patch.object(fc, "known_hang_culprit", known):
+            self.assertFalse(self.hang(["syz_IOConnectCallMethod$Foo_9"]))
+        self.assertEqual(self.calls, [])                      # no triage job
+        self.assertEqual(self.s["phase"], "fuzzing")
+        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_9"])
+        key = self.s["incidents"][-1]["decision"].split()[-1]
+        rec = self.catalog()[key]
+        self.assertTrue(rec["leads"][-1]["verified"])
+        self.assertEqual(rec["leads"][-1]["source"], str(culprit))
+        self.assertIn("slot_0002.syz", [p.name for p in Path(seen["ring"]).iterdir()])
+
+    def test_the_known_culprit_check_is_offline_and_needs_a_cache(self):
+        ring = self.dir / "workdir" / "ring_buffer"
+        ran = []
+        culprit = self.dir / "known.syz"
+        culprit.write_text("x\n")
+
+        def run(cmd, **kw):
+            ran.append(cmd)
+            return mock.Mock(returncode=0, stdout='noise\n{"known": true, "id": "abc", '
+                             '"program": "%s"}\n' % culprit)
+        with mock.patch.object(fc, "evidence_root", lambda s: self.dir), \
+             mock.patch.object(fc.subprocess, "run", run):
+            self.assertIsNone(fc.known_hang_culprit(self.s, ring))   # no cache yet
+            self.assertEqual(ran, [])
+            (self.dir / "hang_probe_cache.json").write_text("{}")
+            got = fc.known_hang_culprit(self.s, ring)
+        self.assertEqual(got["id"], "abc")
+        cmd = ran[0]
+        self.assertIn("-hang-known", cmd)
+        self.assertEqual(cmd[cmd.index("-result_cache") + 1], str(self.dir / "hang_probe_cache.json"))
+        self.assertEqual(cmd[-1], str(ring))
+
+    def test_a_hang_triage_has_room_for_its_reboot_budget(self):
+        self.assertTrue(self.hang())
+        self.s["triage_boots"] = self.d["triage_max_boots"] + 5
+        with mock.patch.object(fc, "triage_state", lambda job: {"stage": "HANG_RING"}), \
+             mock.patch.object(fc, "route_triage_panics", lambda *a, **k: None), \
+             mock.patch.object(fc, "wait_for_stop", lambda *a, **k: None):
+            fc.advance_triage(self.s, self.d)
+        self.assertNotEqual(self.s["status"], "halted")
+        self.assertEqual(self.s["phase"], "triaging")
 
     def test_a_crash_triage_is_not_a_hang_one(self):
         ring = self.dir / "workdir" / "ring_buffer"

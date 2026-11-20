@@ -202,13 +202,16 @@ DEFAULTS = {
     # Bench the program that wedged the executor (an UNVERIFIED lead, see
     # bench_hung_program) so one hang does not recur all run long.
     "bench_hung_programs": True,
-    # Before benching it, minimize the hung program to the call(s) that hang
-    # (triage.py --target-hang, see handle_hang_outcome), so a hang in
-    # `create; set_value(9); create` disables set_value(9), not create. Each
-    # hang triage costs reboots (3-4 typically, triage.HANG_MAX_REBOOTS at
-    # most), so at most this many per item; past it, and whenever triage cannot
-    # produce a culprit, the whole program is benched as an UNVERIFIED lead
-    # (bench_hung_programs) as before. 0 turns hang triage off.
+    # Before benching it, minimize the hang over the ring up to the hung program
+    # to the call(s) it needs (triage.py --target-hang, see handle_hang_outcome),
+    # so a hang in `create; set_value(9); create` disables set_value(9), not
+    # create. Each hang triage costs reboots (about 4, triage.HANG_MAX_REBOOTS
+    # at most), so at most this many per item; past it, and whenever triage
+    # cannot produce a culprit, the whole program is benched as an UNVERIFIED
+    # lead (bench_hung_programs) as before. 0 turns hang triage off. The item's
+    # probe-result cache (hang_cache_path) makes a repeat cheap: every hang an
+    # earlier job paid a reboot for is reused, and a ring that holds a culprit
+    # already verified is benched at once, without a job (known_hang_culprit).
     "max_hang_triages": 3,
     # An executor that survives SIGKILL holds /dev/pishi until the box reboots.
     # The driver reboots for it (free_device_by_reboot), as triage does after a
@@ -1691,7 +1694,7 @@ def config_triage_flags(cfg):
     return out
 
 
-def begin_triage(s, d, sig, ring=None, hang=False):
+def begin_triage(s, d, sig, ring=None, hang=False, result_cache=None):
     """Pause fuzzing and stand up a triage job for a new bug. Returns True on
     success; on any failure the campaign just resumes fuzzing (no phase change).
 
@@ -1742,6 +1745,10 @@ def begin_triage(s, d, sig, ring=None, hang=False):
     # subset (a second bug firing during minimization won't misdirect it). A hang
     # has none: its target is the hang itself.
     target = ["--target-hang"] if hang else ["--target-sig", sig]
+    if hang and result_cache:
+        target += ["--result-cache", str(result_cache)]
+    if hang and d.get("hang_max_reboots") is not None:
+        target += ["--hang-max-reboots", str(d["hang_max_reboots"])]
     args = ["new", job_label(job), "--ring", str(ring)] + target + [
         "--force", "--campaign", s["name"]]
     if idir:
@@ -1910,23 +1917,93 @@ def why_not_triage_hang(s, d, key):
     return None
 
 
-def begin_hang_triage(s, d, key, prog):
-    """Minimize a hung program to the call(s) that hang: a --target-hang triage
-    job on a one-slot ring holding just that program. Returns True when the
-    campaign is triaging.
+def hang_cache_path(s):
+    """The probe-result cache shared by the hang triages of the current item
+    (syz-ring-repro -result_cache): hangs and panics a job paid a reboot for
+    are reused by the next, and verified culprits are listed for
+    known_hang_culprit."""
+    return evidence_root(s) / "hang_probe_cache.json"
+
+
+def stage_hang_ring(s, key, workdir, prog):
+    """Copy the ring a hang triage works on out of the session's ring buffer:
+    every slot up to and including the hung one (ring_buffer/executing names
+    it; newer slots were queued behind it and never ran), with the marker. The
+    live ring is overwritten as soon as fuzzing resumes. Without a readable
+    ring, a one-slot ring holding just the hung program (step 0 is then that
+    program alone). Returns the ring dir, or None."""
+    ring = (evidence_root(s) / "hang-triage" / ("%s_%s" % (key.replace(":", "_"),
+                                                           timefmt.now_ts())) / "ring_buffer")
+    src = Path(workdir) / "ring_buffer" if workdir else None
+    try:
+        ring.mkdir(parents=True, exist_ok=True)
+        want = None
+        if src and (src / "executing").exists():
+            head = (src / "executing").read_text().strip()
+            want = int(head[3:]) if head.startswith("id=") else None
+        copied = 0
+        if want is not None:
+            for p in sorted(src.glob("slot_*.syz")):
+                try:
+                    head = p.read_text().partition("\n")[0]
+                    n = int(head[3:]) if head.startswith("id=") else None
+                except (OSError, ValueError):
+                    continue
+                if n is not None and n <= want:
+                    shutil.copyfile(p, ring / p.name)
+                    copied += 1
+            (ring / "executing").write_text("id=%d\n" % want)
+        if not copied:
+            for p in ring.glob("slot_*.syz"):
+                p.unlink()
+            (ring / "slot_0000.syz").write_text("id=0\n" + Path(prog).read_text())
+            (ring / "executing").write_text("id=0\n")
+            copied = 1
+        log("hang %s: staged %d ring slot(s) up to the hung program at %s" % (key, copied, ring))
+    except (OSError, ValueError) as e:
+        log("hang %s: cannot stage its ring for triage: %s" % (key, e))
+        return None
+    return ring
+
+
+def known_hang_culprit(s, ring):
+    """A VERIFIED hang culprit from the item's result cache that this ring
+    already holds (syz-ring-repro -hang-known, offline), as {"id", "program",
+    ...}, or None. Nothing runs on the device."""
+    cache = hang_cache_path(s)
+    if not (ring and cache.exists()):
+        return None
+    cmd = ringrepro_cmd() + ["-hang-known", "-result_cache", str(cache), str(ring)]
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=120, cwd=str(REPO_ROOT))
+    except (OSError, subprocess.SubprocessError) as e:
+        log("hang: known-culprit check failed: %s" % e)
+        return None
+    lines = [ln for ln in (p.stdout or "").splitlines() if ln.strip()]
+    try:
+        out = json.loads(lines[-1]) if p.returncode == 0 and lines else {}
+    except ValueError:
+        out = {}
+    if out.get("known") and out.get("program") and Path(out["program"]).exists():
+        return out
+    return None
+
+
+def begin_hang_triage(s, d, key, prog, ring=None):
+    """Minimize a hang to the call(s) it needs: a --target-hang triage job on
+    the ring up to the hung program (stage_hang_ring; ring=None stages a
+    one-slot ring holding just `prog`), sharing the item's result cache.
+    Returns True when the campaign is triaging.
 
     The executor that hung still holds the coverage device, and nothing triage
     runs can work until the box reboots: the main loop's held-device check does
     that before the job's first advance (triage_boots 0)."""
-    ring = (evidence_root(s) / "hang-triage" / ("%s_%s" % (key.replace(":", "_"),
-                                                           timefmt.now_ts())) / "ring_buffer")
-    try:
-        ring.mkdir(parents=True, exist_ok=True)
-        (ring / "slot_0000.syz").write_text("id=0\n" + Path(prog).read_text())
-    except OSError as e:
-        log("hang %s: cannot stage its program for triage: %s" % (key, e))
+    if ring is None:
+        ring = stage_hang_ring(s, key, None, prog)
+    if ring is None:
         return False
-    if not begin_triage(s, d, key, ring=ring, hang=True):
+    if not begin_triage(s, d, key, ring=ring, hang=True, result_cache=hang_cache_path(s)):
         return False
     s.setdefault("hang_triaged", []).append(key)
     item = s.get("current_item") or "-"
@@ -1939,11 +2016,14 @@ def handle_hang_outcome(s, d, info):
     """The coordinator work owed after a fuzzing hang. Returns True if the
     campaign flipped to the triaging phase.
 
-    The hung program goes to a hang triage, which minimizes it to the call(s)
-    that hang and benches only those (finish_hang_triage). When it cannot -- the
-    ring does not name the program, the program was triaged before, the item's
-    max_hang_triages are spent, or the job cannot start -- the whole program is
-    benched as an UNVERIFIED lead (bench_hung_programs), the stopgap it was."""
+    The ring up to the hung program goes to a hang triage, which minimizes it
+    to the call(s) the hang needs and benches only those (finish_hang_triage).
+    A ring that already holds a culprit an earlier triage VERIFIED (the item's
+    result cache) benches that culprit at once, as verified, with no job and no
+    reboot. When neither applies -- the ring does not name the program, the
+    program was triaged before, the item's max_hang_triages are spent, or the
+    job cannot start -- the whole program is benched as an UNVERIFIED lead
+    (bench_hung_programs), the stopgap it was."""
     inc = s["incidents"][-1] if s.get("incidents") else {}
     if inc.get("kind") != "hang":
         inc = {}
@@ -1951,9 +2031,17 @@ def handle_hang_outcome(s, d, info):
     if not prog:
         inc["decision"] = "not benched"
         return False
+    ring = stage_hang_ring(s, key, info.get("workdir"), prog)
+    known = known_hang_culprit(s, ring)
+    if known and bench_lead_program(
+            s, s.get("current_config"), key, known["program"],
+            "known hang culprit %s (verified by %s)" % (known.get("id"), known.get("job") or "?"),
+            verified=True):
+        inc["decision"] = "benched known culprit %s as %s" % (known.get("id"), key)
+        return False
     why = why_not_triage_hang(s, d, key)
     if not why:
-        if begin_hang_triage(s, d, key, prog):
+        if begin_hang_triage(s, d, key, prog, ring=ring):
             inc["decision"] = "triaging %s" % key
             return True
         why = "the triage job could not start"
@@ -2189,7 +2277,14 @@ def advance_triage(s, d):
     # and kills us mid-run, and the launchd relaunch must not retry forever.
     s["triage_boots"] += 1
     advance_started = time.time()
-    if s["triage_boots"] > d["triage_max_boots"]:
+    # A hang triage is bounded by its own reboot budget (triage.py
+    # hang_max_reboots); every reboot is an advance, plus the advances that end
+    # without one (an executor error, the held-device reboot), so the advance
+    # cap must leave room for it or the campaign halts on a job still converging.
+    max_boots = d["triage_max_boots"]
+    if s.get("triage_hang"):
+        max_boots = max(max_boots, (d.get("hang_max_reboots") or tri.HANG_MAX_REBOOTS) + 20)
+    if s["triage_boots"] > max_boots:
         s["status"] = "halted"
         s["halt_reason"] = ("triage stuck on %s after %d boots (job %s)"
                             % (s.get("triage_bug_sig"), s["triage_boots"], job))
