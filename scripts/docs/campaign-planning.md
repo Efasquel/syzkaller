@@ -458,7 +458,7 @@ new basic block was found in the last **H hours of fuzzing**, end the item with
   set changes, because a re-enabled or newly benched syscall changes the attack
   surface.
 - **Validation:** `new` and `doctor` reject an `H` shorter than 6 samples
-  (`poll_seconds` is 10 min).
+  (`poll_seconds` is 1 min).
 - **Fair comparisons:** `plan check` **warns** when a config is listed more
   than once and a plateau is set. Samples then end at different fuzz times, so
   they no longer compare equal budgets.
