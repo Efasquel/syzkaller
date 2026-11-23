@@ -146,7 +146,8 @@ So:
   "defaults": {
     "max_hours": 6,
     "max_plateau_hours": null,
-    "reuse_known_culprits": false
+    "reuse_known_culprits": false,
+    "reuse_known_hangs": true
   },
   "items": [
     {"config": "config/AppleFDEKeyStore_gram.cfg"},
@@ -187,6 +188,11 @@ So:
   not reproduce; a verified reproducer answers that already. Off by default
   because a strict evaluation of time-to-reproducer wants every sample to pay
   its own minimization; on, it saves tens of boots per known bug per sample.
+- **`reuse_known_hangs`** (default `true`): at item start, bench the last call
+  of every verified hang culprit in `bugs/known_hangs.json` that the item's
+  config enables (HARD, verified, under `hang-known:<id>`). On by default
+  because a hang costs a reboot every time it recurs; off to make a sample
+  re-find its hangs.
 - **`loop` is dropped.** A hunt is a plan with a long `max_hours`; "run
   forever" is queueing the plan again (§7).
 - **Whole-line `#` comments are allowed** in plans, read by the same `cfgutil`

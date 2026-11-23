@@ -70,6 +70,23 @@ of every script and library in this directory, see [docs/OVERVIEW.md](docs/OVERV
    campaign would hit those too; after fixing it, `resume <name>` and restart
    the agent: `sudo launchctl kickstart -k gui/$(id -u fuzz)/com.fuzz-campaign.box.runner`.
 
+   **Fresh boot (opt-in).** `new … --fresh-boot` makes the box reboot before the
+   campaign's first start, so it begins on a boot nothing else has run on;
+   after the reboot, auto-login relaunches the agent and the campaign starts.
+   It only applies to a campaign that has never started (one resuming after a
+   panic is already on a fresh boot), and the box first waits until nothing
+   else holds `/dev/pishi` -- a campaign, `syz-gramcov`, `syz-execprog` --
+   since the reboot would kill it. It needs the runner's user to reboot with no
+   password; without that the campaign starts on the current boot and the log
+   says why. `doctor` checks it.
+
+        # /etc/sudoers.d/fuzz (edit with `sudo visudo -f /etc/sudoers.d/fuzz`)
+        fuzz ALL=(root) NOPASSWD: /sbin/shutdown -r now
+
+   A reboot closes every session on the Mac, yours included; only fuzz comes
+   back by itself (auto-login). So only use it for campaigns queued while you
+   are not working on the box. `--no-fresh-boot` turns it off on a `--copy`.
+
 5. Watch it.
 
         $ /usr/bin/python3 scripts/fuzz-campaign.py status          # the box: queue + current campaign
@@ -93,6 +110,68 @@ of every script and library in this directory, see [docs/OVERVIEW.md](docs/OVERV
   manager also starts up, triages the corpus and waits on RPC; a measured run
   was 56% execution. For the real figure use `runstats.py show`, which reads
   syz-manager's own counter.
+- **A program stuck in the kernel needs a reboot.** Its executor cannot be
+  killed and holds `/dev/pishi`, so no manager can start. Before starting or
+  resuming an item the driver looks for leftover executors (only when no
+  manager, `syz-gramcov` or `syz-execprog` is running), kills them, and gives
+  them 20 seconds. If one survives, it saves the stack (`<item>/hangs/<time>/`,
+  from `fuzz-session.py diagnose-hang`), reboots, and carries on after the
+  boot, without charging the next item's clock. It needs the same sudoers rule
+  as fresh boot; without it the campaign halts (`HALTED/DEVICE`) and the reason
+  says what to do. To make a campaign halt instead of rebooting -- when you run
+  one by hand on a machine you are working on -- set
+  `"limits": {"reboot_on_held_device": false}` in its `campaign.json`.
+- **A program that wedges the executor while fuzzing is minimized, not just
+  benched.** The campaign reads the program from `ring_buffer/executing`,
+  copies the ring up to it, starts a hang triage over that ring
+  (`triage.py --target-hang`, see `README-triage.md`: the hang usually needs
+  what earlier programs left behind), reboots to free the device, and benches
+  only the call that hangs, under `hang:<sha1 of the program>`: the verified
+  culprit's LAST call, as one HARD selector (every call after the blocking one
+  would have been minimized away; the earlier calls only set up state and carry
+  most of the coverage, so they stay enabled). In `create; set_value(9); create`
+  that is `set_value(9)`, not `create`. A culprit with `(async)` calls is
+  benched the same way, with a warning. A later hang whose culprit ends in
+  another call benches that one in turn. It costs
+  about 4 reboots (at most 30), plus the one that frees the device. Each program is
+  triaged once; each item gets `max_hang_triages` (3) triages that end
+  without a verified culprit (a verified one does not count: it benches its
+  hang for good). **A hang
+  without a verified culprit benches nothing**: past the cap, when triage
+  cannot start, or when it ends unverified, out of reboots or with no repro,
+  the hang may be a probe error or a culprit the ring no longer holds, and
+  benching it would disable calls on no proof. The same goes for a crash
+  triage whose search kept hanging. `bench_hung_programs: true` restores the
+  old stopgap (the smallest program seen to hang, else the whole program, as
+  an unverified lead).
+- **Verified hang culprits carry across campaigns.** A hang triage that ends
+  verified adds its culprit to `bugs/known_hangs.json` (beside the bug
+  inventory, which outlives campaigns for the same reason; the pruned program
+  is copied to `bugs/known_hangs/<id>.syz`). An entry holds the kext, the
+  culprit's syscall set, call sequence and selector sequence, its `bench_call`,
+  when and on which boot it was verified, an async warning flag, and every
+  campaign/item/job that found it; the same culprit found again (same
+  `bench_call` and call sequence) adds a source instead of an entry. Before an
+  item starts fuzzing, every known hang whose `bench_call` the item's config
+  enables is benched as a verified HARD selector under `hang-known:<id>`, logged
+  in `campaign.log`, listed by `quarantine` and counted in `status` ("known
+  hangs"). A campaign opts out with `"reuse_known_hangs": false` in its
+  `defaults` (`new --no-reuse-known-hangs`); it is on by default, unlike
+  `reuse_known_culprits`, because every hang costs a reboot. Matching a new
+  hang's programs against stored ones is not done: the fuzzer reaches the same
+  bug through different bytes.
+- **Failed boots are counted, and too many send the Mac to Recovery.** The
+  power-management chip counts failed boots across resets; past a threshold
+  the Mac comes up in recoveryOS with third-party kernel extensions off
+  ("Panic Medic Boot"), and nothing restarts the campaign there. macOS clears
+  the count about ten seconds into each boot, so it only builds up when a panic
+  lands before that. At every start the driver waits for the count to read
+  zero (`boot_settle_seconds`, 60) before touching the device, and halts
+  (`HALTED/BOOT`) when a boot begins with `boot_fail_limit` (2) failed boots
+  in a row. Every boot is recorded in `run/boot-history.jsonl` -- counters,
+  the NVRAM entries a failed boot leaves, the newest panic report -- because
+  macOS keeps its own record for a day at most. If the Mac does land in
+  Recovery, that file shows the boots that led there.
 - **Crashes pause fuzzing.** The campaign stands up a triage job, minimizes to a
   reproducer, and quarantine benches the offending syscall so fuzzing can
   continue. See [README-triage.md](README-triage.md).

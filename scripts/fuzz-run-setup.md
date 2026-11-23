@@ -154,7 +154,8 @@ Safe to re-run mid-campaign:
 
 Campaign state is runtime and deliberately **not** synced; every item starts with
 an empty quarantine by design. The bug ledger is the one piece of memory worth
-carrying over — `--reuse-known-culprits` and the dedup across campaigns read it —
+carrying over — `--reuse-known-culprits`, the known hangs (`bugs/known_hangs.json`)
+and the dedup across campaigns read it —
 and the box writes it afterwards, so copy it by hand, once, before the first run:
 
 ```sh
@@ -215,6 +216,9 @@ they name -- the experiment and its write-up -- while the rest of the folder
   a bug whose reproducer is already verified in `bugs/`, the item
   benches that culprit at the first sighting and spends no triage on it. Off, every
   item pays its own minimization -- the strict choice for time-to-reproducer.
+- **`--no-reuse-known-hangs`**: do not bench `bugs/known_hangs.json` at item
+  start. On by default: a verified hang culprit's last call is benched in every
+  item whose config enables it, since every recurrence costs a reboot.
 - **`--copy <campaign>`** copies another campaign's plan into a new one; any
   flag given alongside overrides what it brought, even a flag set to its
   default. That is how a plan is reused.
@@ -675,6 +679,16 @@ failure, and re-running will not improve it. The job's `stuck_kind` says which:
 | `ring-only` | no subset of the merged program reproduced, but the ring replayed as fuzzed crashed twice: merging loses what the bug needs. The ring is kept in the job as `ring/` | benches nothing; *exhausted* |
 | `ring-unverified` / `ring-other` | the ring crashed once only (kept as `ring/` too) / panicked with a different bug | benches nothing; *exhausted* |
 | `hang` | the job hung 3 times (each hang costs a reboot) | benches the hung program under its own quarantine key `hang:<job>` (`hang:t1`); the target is *exhausted* |
+
+A **hang triage** (a program that wedged the executor while fuzzing, `--target-hang`,
+minimized over the ring up to it) ends differently: `DONE` benches the minimized
+culprit's LAST call under `hang:<hash>` as a *verified* single selector (disabled;
+the calls before it only set up state and stay enabled, and an `(async)` call in
+the culprit is logged as a warning) and adds it to `bugs/known_hangs.json`; `unverified` and `hang-budget` (30 reboots spent by default) bench the
+smallest program seen to hang as a lead; `no-repro` (the ring, replayed as fuzzed,
+did not hang) benches the whole program as a lead, as a hang did before hang
+triage. Every later item (in any campaign of this tree) whose config enables a
+known hang's last call benches it at start (`reuse_known_hangs`, on by default).
 
 When the connection culprit was verified but the call stage cannot reduce it, the job
 still ends `DONE`, with the connection culprit as the reproducer.

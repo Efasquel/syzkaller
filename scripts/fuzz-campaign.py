@@ -99,7 +99,8 @@ from lib import plan as planlib  # noqa: E402
 from lib import requests as req  # noqa: E402
 from lib import boxqueue  # noqa: E402
 from lib import schedule  # noqa: E402
-import bug_registry as br  # noqa: E402  (known_culprit; routing still shells out)
+import bug_registry as br  # noqa: E402
+from lib import knownhangs  # noqa: E402  (known_culprit; routing still shells out)
 from lib import timefmt  # noqa: E402
 from lib.style import style  # noqa: E402
 from lib.tablefmt import render, tabulate  # noqa: E402
@@ -193,8 +194,48 @@ DEFAULTS = {
     # One `syz-executor exec` process per program, so a healthy one lives
     # milliseconds. Alive this long means a syscall that never returned -- a
     # direct hang signal, rather than waiting hang_after_seconds to infer one
-    # from a stalled counter. Generous, so a legitimately slow program is safe.
-    "exec_stuck_seconds": 600,
+    # from a stalled counter. 5 min: healthy programs run at tens per second on
+    # the slowest target (a VM), so this is still far above a slow program.
+    "exec_stuck_seconds": 300,
+    # How often that check runs while fuzzing (one `ps`, cheap), independently
+    # of poll_seconds. Worst-case detection: exec_stuck + stuck_check seconds.
+    "stuck_check_seconds": 30,
+    # Bench a hang on UNVERIFIED evidence: the whole hung program when hang
+    # triage cannot run or finds nothing, the smallest program seen to hang when
+    # triage ends unverified or out of reboots, and the program a crash triage
+    # kept hanging on. Off: a hang that is not verified may be a probe error or
+    # a culprit the ring no longer holds, and benching it would disable calls on
+    # no proof. Only a verified hang culprit is benched (its last call, HARD),
+    # and the known-hangs list carries it to later items. On restores the old
+    # stopgap.
+    "bench_hung_programs": False,
+    # Before benching it, minimize the hang over the ring up to the hung program
+    # to the call(s) it needs (triage.py --target-hang, see handle_hang_outcome),
+    # so a hang in `create; set_value(9); create` disables set_value(9), not
+    # create. Each hang triage costs reboots (about 4, triage.HANG_MAX_REBOOTS
+    # at most), so at most this many per item that end WITHOUT a verified
+    # culprit: a verified one is refunded, since it benches its hang for good
+    # and only the unverified ones burn reboots for nothing. Past the cap, and
+    # whenever triage cannot produce a verified culprit, nothing is benched
+    # (bench_hung_programs off; on, the old UNVERIFIED lead). 0 turns hang
+    # triage off. A verified
+    # culprit is not triaged again in later campaigns: it goes to the known-hangs
+    # list and is benched at every item start (reuse_known_hangs).
+    "max_hang_triages": 3,
+    # An executor that survives SIGKILL holds /dev/pishi until the box reboots.
+    # The driver reboots for it (free_device_by_reboot), as triage does after a
+    # hung probe. Set false in a campaign's limits to halt instead -- e.g. when
+    # running a campaign by hand on a machine you are working on.
+    "reboot_on_held_device": True,
+    # Boot-failure guard (settle_after_boot; lib/bootinfo explains Panic Medic).
+    # After a boot the driver waits this long for the PMU's boot-error counters
+    # to read zero -- macOS clears them about ten seconds in -- so that a panic
+    # caused by fuzzing never adds to a count left over from the boot before.
+    "boot_settle_seconds": 60,
+    # A boot that begins with this many failed boots on the counter halts the
+    # campaign: one more and the Mac may come up in recoveryOS, where nothing
+    # relaunches the driver. 0 turns the halt off (the wait and the history stay).
+    "boot_fail_limit": 2,
     # A gap between the driver's last save and the next boot is reboot overhead.
     # Capped, because an unbounded gap is not overhead -- it is the rig sitting
     # idle while you were asleep, and charging that would make the wall clock a
@@ -817,6 +858,10 @@ def init_state(name):
         "phase": None, "triage_job": None, "triage_bug_sig": None,
         "triage_boots": 0, "triage_seq": 0, "suppressed_sigs": [],
         "exhausted_sigs": [],
+        # Hang keys (hang:<sha1 of the program>) already given a hang triage, so
+        # the same program is never minimized twice, and how many each item
+        # spent against max_hang_triages (a verified one is refunded).
+        "hang_triaged": [], "hang_triages": {},
         # Second bugs a triage job surfaced, waiting for a job of their own, and
         # per-job bookkeeping (panics routed, bugs announced / queued).
         "triage_queue": [], "triage_seen": {},
@@ -905,6 +950,7 @@ COORDINATOR_DEFAULTS = {
     "phase": "fuzzing", "triage_job": None, "triage_bug_sig": None,
     "triage_boots": 0, "triage_seq": 0, "suppressed_sigs": [],
         "exhausted_sigs": [],
+    "hang_triaged": [], "hang_triages": {},
     "panic_sig_watermark": 0.0,
     # Clocks added after the first campaigns ran; absent in their state files.
     "triage_seconds": 0.0, "overhead_seconds": 0.0,
@@ -1131,7 +1177,9 @@ def activity_seconds(s):
 # kind is what you need first -- "did I do this, did the brake, or did the
 # breaker" -- and it is derived here rather than stored so every halt path,
 # including the ones in other commands, gets it for free.
-HALT_KINDS = (("brake", "brake:"), ("user", "by user"), ("crash-loop", "crash loop"),
+HALT_KINDS = (("brake", "brake:"), ("device", "hold the coverage device"),
+              ("boot", "failed boots in a row"),
+              ("user", "by user"), ("crash-loop", "crash loop"),
               ("disk", "low disk"), ("startup", "failed to start"),
               ("triage", "triage"), ("max_crashes", "every item reached max_crashes"))
 
@@ -1655,12 +1703,15 @@ def config_triage_flags(cfg):
     return out
 
 
-def begin_triage(s, d, sig, ring=None):
+def begin_triage(s, d, sig, ring=None, hang=False):
     """Pause fuzzing and stand up a triage job for a new bug. Returns True on
     success; on any failure the campaign just resumes fuzzing (no phase change).
 
     `ring` defaults to the session's ring buffer; a queued second bug brings its
-    own (a one-slot ring holding the program that crashed with it)."""
+    own (a one-slot ring holding the program that crashed with it), and so does
+    a hang. hang=True makes a --target-hang job: `sig` is then the hang key
+    (hang:<hash>), which names the job and its quarantine record, and triage
+    minimizes toward the program hanging rather than a panic signature."""
     if ring is None:
         info = inspect(s["session_id"]) if s.get("session_id") else {"found": False}
         workdir = info.get("workdir")
@@ -1700,9 +1751,13 @@ def begin_triage(s, d, sig, ring=None):
         return False
     tri.update(config_triage_flags(cfg_path))
     # Pin the target signature so triage's crash gate is active from the first
-    # subset (a second bug firing during minimization won't misdirect it).
-    args = ["new", job_label(job), "--ring", str(ring), "--target-sig", sig, "--force",
-            "--campaign", s["name"]]
+    # subset (a second bug firing during minimization won't misdirect it). A hang
+    # has none: its target is the hang itself.
+    target = ["--target-hang"] if hang else ["--target-sig", sig]
+    if hang and d.get("hang_max_reboots") is not None:
+        target += ["--hang-max-reboots", str(d["hang_max_reboots"])]
+    args = ["new", job_label(job), "--ring", str(ring)] + target + [
+        "--force", "--campaign", s["name"]]
     if idir:
         args += ["--dir", job]
     if cfg_path:
@@ -1724,6 +1779,7 @@ def begin_triage(s, d, sig, ring=None):
     s["phase"] = "triaging"
     s["triage_job"] = job
     s["triage_bug_sig"] = sig
+    s["triage_hang"] = bool(hang)
     s["triage_boots"] = 0
     # Not necessarily new -- the quarantine only sends confirmed recurrences and
     # escapes here, so say what it is rather than implying a first sighting.
@@ -1749,24 +1805,159 @@ def _bench_culprit(s, culprit):
         log("already benched in %s: %s" % (cfg.name, n))
 
 
-def bench_lead_program(s, cfg, key, program, why):
+def bench_lead_program(s, cfg, key, program, why, verified=False, selectors=None):
     """Bench `program`'s selectors under quarantine key `key` as an UNVERIFIED
-    lead. Returns True if anything was benched."""
-    try:
-        seq = culprit_sequence(program)
-    except RuntimeError as e:
-        log("  cannot read selectors from %s (%s); nothing benched" % (program, e))
-        return False
+    lead (verified=True: a minimized hang culprit, see qm.bench_lead). With
+    `selectors`, bench exactly those instead of every selector the program
+    names (bench_hang_culprit: only its last call). Returns True if anything
+    was benched."""
+    if selectors:
+        seq = list(selectors)
+    else:
+        try:
+            seq = culprit_sequence(program)
+        except RuntimeError as e:
+            log("  cannot read selectors from %s (%s); nothing benched" % (program, e))
+            return False
     qs = load_qstate(cfg)
-    res = qm.bench_lead(qs, key, seq, program)
+    res = qm.bench_lead(qs, key, seq, program, verified=verified)
     if res is None:
         log("  %s names no selector; nothing benched" % program)
         return False
     save_qstate(cfg, qs)
     apply_disabled(cfg, qs)
-    log("  benched UNVERIFIED lead for %s (%s): %s -> %s/%s; disabled=%s"
-        % (key, why, program, res["category"], res["disposition"], res["disabled"]))
+    log("  benched %s for %s (%s): %s -> %s/%s; disabled=%s"
+        % ("VERIFIED culprit" if verified else "UNVERIFIED lead", key, why, program,
+           res["category"], res["disposition"], res["disabled"]))
     return True
+
+
+HANG_BENCH_CALL_RE = re.compile(r"^\s*(?:r\d+\s*=\s*)?(syz_IOConnect(?:Call\w*Method|Trap\d+)[\w$]*)\(")
+
+
+def last_hang_call(program):
+    """(name, async_calls) for a culprit file without a recorded bench_call:
+    its last method/trap call, and the calls marked (async). Multi-slot files
+    read the same way (their '#' lines are skipped). (None, []) if unreadable."""
+    try:
+        lines = Path(program).read_text().splitlines()
+    except OSError:
+        return None, []
+    name, async_calls = None, []
+    for i, ln in enumerate(lines):
+        if ln.lstrip().startswith("#"):
+            continue
+        m = HANG_BENCH_CALL_RE.match(ln)
+        call = re.match(r"^\s*(?:r\d+\s*=\s*)?([\w$]+)\(", ln)
+        if call and re.search(r"\)\s*\([^()]*\basync\b[^()]*\)\s*$", ln):
+            async_calls.append("%s #%d" % (call.group(1), i))
+        if m:
+            name = m.group(1)
+    return name, async_calls
+
+
+def bench_hang_culprit(s, cfg, key, program, why, bench_call=None, async_calls=None):
+    """Bench a VERIFIED hang culprit by its LAST call only, as a single HARD
+    selector. In a 1-minimal culprit run in order, every call after the one
+    that blocks would have been removed, so the last call is the one that
+    hangs; the earlier ones (create_surface in t2's) only set up state and
+    carry most of the coverage. `bench_call` is what syz-ring-repro recorded
+    (ring_hang.json); without it the file's last method or
+    trap call. An (async) call breaks the reasoning -- a later call can run
+    while it is still blocked -- so it is benched anyway, with a warning naming
+    them. Each verified culprit benches its own last call, so a second hang in
+    the same driver escalates to the next call by itself."""
+    if not bench_call:
+        bench_call, parsed = last_hang_call(program)
+        async_calls = async_calls or parsed
+    if not bench_call:
+        log("  %s names no method or trap call; benching every selector it names" % program)
+        return bench_lead_program(s, cfg, key, program, why, verified=True)
+    if async_calls:
+        log("  WARNING: culprit %s has async call(s) %s: the last call need not be the "
+            "one that blocks; benching %s anyway" % (program, ", ".join(async_calls), bench_call))
+    return bench_lead_program(s, cfg, key, program, "%s; its last call" % why, verified=True,
+                              selectors=[bench_call])
+
+
+def known_hangs_path():
+    """The known-hangs list (lib/knownhangs.py): verified hang culprits, kept
+    beside the bug inventory so they outlive the campaign that found them."""
+    return BUGS_DIR / "known_hangs.json"
+
+
+def record_known_hang(s, st, job, culprit):
+    """Add (or update) the known-hangs entry for a hang triage that ended
+    VERIFIED, so later campaigns bench its last call at item start. Best-effort:
+    the culprit is already benched in this item."""
+    bench_call = (st or {}).get("bench_call") or last_hang_call(culprit)[0]
+    if not bench_call:
+        log("  known hangs: %s names no method or trap call; not recorded" % culprit)
+        return None
+    meta = item_meta(s.get("current_config")) or {}
+    source = {"campaign": s.get("name"), "item": s.get("current_item") or meta.get("item"),
+              "config": config_id(meta["config"]) if meta.get("config") else None,
+              "job": str(job), "at": now_iso()}
+    try:
+        hid, new = knownhangs.record(
+            known_hangs_path(), culprit, bench_call,
+            calls=(st or {}).get("calls"), selectors=(st or {}).get("selectors"),
+            async_calls=(st or {}).get("async_calls"), kext=target_of(s).get("kext"),
+            fmt=(st or {}).get("culprit_format"), verified_at=(st or {}).get("verified_at"),
+            verified_boot=(st or {}).get("verified_boot"), source=source, now=now_iso())
+    except (OSError, ValueError) as e:
+        log("  known hangs: could not record %s: %s" % (culprit, e))
+        return None
+    log("  known hangs: %s %s (bench %s) in %s"
+        % ("added" if new else "updated", hid, bench_call, known_hangs_path()))
+    return hid
+
+
+def known_hang_key(hid):
+    """The quarantine key a known hang is benched under."""
+    return "hang-known:%s" % hid
+
+
+def apply_known_hangs(s, d, cfg):
+    """Bench the last call of every known hang whose call this config enables,
+    before fuzzing starts: a hang verified in an earlier campaign is a fact
+    about the driver, and re-finding it costs a hang, a triage and its reboots.
+    HARD, verified, under hang-known:<id>, once per config (the record makes a
+    later start a no-op). Off with reuse_known_hangs: false in the campaign's
+    defaults. Returns the ids benched now."""
+    if not (d.get("defaults") or {}).get("reuse_known_hangs", True):
+        return []
+    path = known_hangs_path()
+    if not (cfg and path.exists()):
+        return []
+    conf = read_cfg(cfg)
+    if conf is None:
+        return []
+    qs = load_qstate(cfg)
+    benched = []
+    for e in knownhangs.applicable(knownhangs.load(path), conf):
+        key = known_hang_key(e["id"])
+        if key in qs["catalog"]:
+            continue
+        src = (e.get("sources") or [{}])[0]
+        res = qm.bench_lead(qs, key, [e["bench_call"]], e.get("program"), verified=True)
+        if res is None:
+            continue
+        qs["catalog"][key]["known_hang"] = {
+            "id": e["id"], "from": "%s/%s %s" % (src.get("campaign") or "?",
+                                                  src.get("item") or "?", src.get("job") or "?")}
+        benched.append(e["id"])
+        log("known hang %s: benched %s (HARD, verified %s by %s/%s; reuse_known_hangs)%s"
+            % (e["id"], e["bench_call"], timefmt.fmt_epoch(e["verified_at"], short=True)
+               if e.get("verified_at") else "earlier", src.get("campaign") or "?",
+               src.get("item") or "?",
+               "; WARNING: its culprit has async call(s) %s" % ", ".join(e["async_calls"])
+               if e.get("async_calls") else ""))
+    if benched:
+        save_qstate(cfg, qs)
+        s.setdefault("known_hangs_applied", {})[str(cfg)] = (
+            s.get("known_hangs_applied", {}).get(str(cfg), []) + benched)
+    return benched
 
 
 def bench_hang(s, job, cfg, program):
@@ -1778,6 +1969,244 @@ def bench_hang(s, job, cfg, program):
         return
     bench_lead_program(s, cfg, "hang:%s" % job_label(job), program,
                        "hung %d times in triage" % tri.MAX_HANGS)
+
+
+def hung_ring_program(workdir, dst):
+    """Copy the program the executor was running when it hung to dst, without its
+    id header. Returns dst, or None.
+
+    Not the newest slot: the runner sends 2*procs programs ahead, so the newest
+    slot is usually queued behind the one that never returned. The manager
+    records the id the executor reports starting in ring_buffer/executing, and
+    that names it."""
+    ring = Path(workdir) / "ring_buffer"
+    try:
+        head = (ring / "executing").read_text().strip()
+        want = int(head[3:]) if head.startswith("id=") else None
+    except (OSError, ValueError):
+        return None
+    if want is None:
+        return None
+    for p in ring.glob("slot_*.syz"):
+        try:
+            head, _, body = p.read_text().partition("\n")
+        except OSError:
+            continue
+        if head == "id=%d" % want:
+            dst = Path(dst)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(body)
+            return str(dst)
+    return None
+
+
+def hung_program(s, info):
+    """(key, program) for the program that wedged the executor during fuzzing,
+    copied out of the ring under the item's hangs/; (None, None) when the ring
+    does not name it. The key is hang:<sha1[:12] of the program>, so the same
+    program hanging again lands on one quarantine record."""
+    cfg = s.get("current_config")
+    workdir = info.get("workdir")
+    if not (cfg and workdir):
+        log("hang: no config or workdir; the hung program is unknown")
+        return None, None
+    idir = effective_item_dir(cfg) or Path(workdir)
+    n = sum(1 for i in s.get("incidents") or [] if i.get("kind") == "hang")
+    prog = hung_ring_program(workdir, Path(idir) / "hangs" / ("hang-%d.syz" % n))
+    if not prog:
+        log("hang: the ring does not name the executing program (no "
+            "ring_buffer/executing, or its slot was overwritten)")
+        return None, None
+    import hashlib
+    key = "hang:%s" % hashlib.sha1(Path(prog).read_bytes()).hexdigest()[:12]
+    log("hang: the executing program was %s" % prog)
+    return key, prog
+
+
+def bench_hung_program(s, d, info):
+    """A program wedged the executor during fuzzing: bench its selectors as an
+    UNVERIFIED lead, so the same hang does not cost a reboot again and again.
+    One selector is disabled outright, several become a SOFT rotating group.
+    The key is the program's hash, so the same program hanging again adds to one
+    record. Returns the key, or None when nothing was benched.
+
+    The fallback for a hang that triage does not minimize (handle_hang_outcome):
+    imprecise, since every selector in the program rotates off, not only the
+    one that hangs."""
+    key, prog = hung_program(s, info)
+    if not prog:
+        log("hang: nothing benched")
+        return None
+    if bench_lead_program(s, s.get("current_config"), key, prog,
+                          "wedged the executor during fuzzing"):
+        return key
+    return None
+
+
+def why_not_triage_hang(s, d, key):
+    """Why a hang should NOT get a triage of its own, or None."""
+    cap = d.get("max_hang_triages", DEFAULTS["max_hang_triages"])
+    if cap <= 0:
+        return "hang triage is off (max_hang_triages: 0)"
+    if key in (s.get("hang_triaged") or []):
+        return "this program was already triaged"
+    item = s.get("current_item") or "-"
+    spent = (s.get("hang_triages") or {}).get(item, 0)
+    if spent >= cap:
+        return "item %s has spent its %d hang triage(s)" % (item, cap)
+    return None
+
+
+def stage_hang_ring(s, key, workdir, prog):
+    """Copy the ring a hang triage works on out of the session's ring buffer:
+    every slot up to and including the hung one (ring_buffer/executing names
+    it; newer slots were queued behind it and never ran), with the marker. The
+    live ring is overwritten as soon as fuzzing resumes. Without a readable
+    ring, a one-slot ring holding just the hung program (step 0 is then that
+    program alone). Returns the ring dir, or None."""
+    ring = (evidence_root(s) / "hang-triage" / ("%s_%s" % (key.replace(":", "_"),
+                                                           timefmt.now_ts())) / "ring_buffer")
+    src = Path(workdir) / "ring_buffer" if workdir else None
+    try:
+        ring.mkdir(parents=True, exist_ok=True)
+        want = None
+        if src and (src / "executing").exists():
+            head = (src / "executing").read_text().strip()
+            want = int(head[3:]) if head.startswith("id=") else None
+        copied = 0
+        if want is not None:
+            for p in sorted(src.glob("slot_*.syz")):
+                try:
+                    head = p.read_text().partition("\n")[0]
+                    n = int(head[3:]) if head.startswith("id=") else None
+                except (OSError, ValueError):
+                    continue
+                if n is not None and n <= want:
+                    shutil.copyfile(p, ring / p.name)
+                    copied += 1
+            (ring / "executing").write_text("id=%d\n" % want)
+        if not copied:
+            for p in ring.glob("slot_*.syz"):
+                p.unlink()
+            (ring / "slot_0000.syz").write_text("id=0\n" + Path(prog).read_text())
+            (ring / "executing").write_text("id=0\n")
+            copied = 1
+        log("hang %s: staged %d ring slot(s) up to the hung program at %s" % (key, copied, ring))
+    except (OSError, ValueError) as e:
+        log("hang %s: cannot stage its ring for triage: %s" % (key, e))
+        return None
+    return ring
+
+
+def begin_hang_triage(s, d, key, prog, ring=None):
+    """Minimize a hang to the call(s) it needs: a --target-hang triage job on
+    the ring up to the hung program (stage_hang_ring; ring=None stages a
+    one-slot ring holding just `prog`). Returns True when the campaign is
+    triaging.
+
+    The executor that hung still holds the coverage device, and nothing triage
+    runs can work until the box reboots: the main loop's held-device check does
+    that before the job's first advance (triage_boots 0)."""
+    if ring is None:
+        ring = stage_hang_ring(s, key, None, prog)
+    if ring is None:
+        return False
+    if not begin_triage(s, d, key, ring=ring, hang=True):
+        return False
+    s.setdefault("hang_triaged", []).append(key)
+    item = s.get("current_item") or "-"
+    s.setdefault("hang_triages", {})[item] = s["hang_triages"].get(item, 0) + 1
+    s["triage_hang_program"] = str(prog)
+    return True
+
+
+def handle_hang_outcome(s, d, info):
+    """The coordinator work owed after a fuzzing hang. Returns True if the
+    campaign flipped to the triaging phase.
+
+    The ring up to the hung program goes to a hang triage, which minimizes it
+    to the call(s) the hang needs and benches only those (finish_hang_triage).
+    When it cannot -- the ring does not name the program, the program was
+    triaged before, the item's max_hang_triages are spent, or the job cannot
+    start -- nothing is benched, unless bench_hung_programs asks for the old
+    stopgap (the whole program as an UNVERIFIED lead)."""
+    inc = s["incidents"][-1] if s.get("incidents") else {}
+    if inc.get("kind") != "hang":
+        inc = {}
+    key, prog = hung_program(s, info)
+    if not prog:
+        inc["decision"] = "not benched"
+        return False
+    why = why_not_triage_hang(s, d, key)
+    if not why:
+        ring = stage_hang_ring(s, key, info.get("workdir"), prog)
+        if ring and begin_hang_triage(s, d, key, prog, ring=ring):
+            inc["decision"] = "triaging %s" % key
+            return True
+        why = "the triage job could not start"
+    log("hang %s: not triaged: %s" % (key, why))
+    if not d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
+        log("hang %s: NOT benched: no verified culprit (bench_hung_programs off)" % key)
+        inc["decision"] = "not benched"
+        return False
+    ok = bench_lead_program(s, s.get("current_config"), key, prog,
+                            "wedged the executor during fuzzing")
+    inc["decision"] = "benched lead %s" % key if ok else "not benched"
+    return False
+
+
+def refund_hang_triage(s):
+    """A hang triage that ended verified does not count against the item's
+    max_hang_triages: it benched its hang for good (and the known-hangs list
+    carries it on), so only triages that end unverified use up the cap."""
+    item = s.get("current_item") or "-"
+    n = (s.get("hang_triages") or {}).get(item, 0)
+    if n > 0:
+        s["hang_triages"][item] = n - 1
+
+
+def finish_hang_triage(s, d, st, job, cfg):
+    """Bench what a finished hang triage found, under its hang key. Returns a
+    short description of what was benched, for the closing log line.
+
+      DONE         the minimized culprit, re-checked to hang alone: its LAST call
+                   benched as a VERIFIED single selector (HARD), see
+                   bench_hang_culprit.
+    Anything short of DONE benches nothing: a hang that does not reproduce may
+    be a probe error or a culprit the staged ring does not hold. Only with
+    bench_hung_programs (off by default) does it bench, as UNVERIFIED leads:
+      unverified   the smallest subset seen to hang during the search;
+      hang-budget  the smallest program seen to hang before the reboot budget
+                   ran out;
+      anything else (nothing hung, or no culprit file): the whole program."""
+    key = s.get("triage_bug_sig")
+    whole = s.get("triage_hang_program")
+    stage = (st or {}).get("stage")
+    kind = (st or {}).get("stuck_kind")
+    if stage == "DONE":
+        culprit = st.get("final_culprit") or st.get("conn_culprit")
+        if culprit and Path(culprit).exists() and bench_hang_culprit(
+                s, cfg, key, culprit, "minimized hang culprit, hangs alone",
+                bench_call=st.get("bench_call"), async_calls=st.get("async_calls")):
+            record_known_hang(s, st, job, culprit)
+            refund_hang_triage(s)
+            return "benched (verified culprit, last call)"
+    if not d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
+        log("  hang triage %s ended %s: no verified culprit, NOT benched "
+            "(bench_hung_programs off)" % (job_label(job), kind or stage))
+        return "not benched (no verified culprit)"
+    if kind in ("unverified", "hang-budget"):
+        lead = st.get("conn_culprit") if kind == "unverified" else st.get("hang_culprit")
+        if lead and Path(lead).exists() and bench_lead_program(
+                s, cfg, key, lead, "smallest program seen to hang in triage (%s)" % kind):
+            return "benched (UNVERIFIED lead, %s)" % kind
+    log("  hang triage %s gave no culprit (%s); falling back to the whole program"
+        % (job_label(job), stage if stage == "DONE" else kind))
+    if (whole and Path(whole).exists() and cfg
+            and bench_lead_program(s, cfg, key, whole, "wedged the executor during "
+                                   "fuzzing; triage could not minimize it")):
+        return "benched (whole program, UNVERIFIED)"
+    return "not benched"
 
 
 def newest_ring_program(workdir, dst):
@@ -1854,7 +2283,8 @@ def route_triage_panics(s, st, job):
             continue
         seen["routed"].append(rep)       # a report that is gone will not come back
         sig = inc.get("signature")
-        other = bool(sig and target and sig != target)
+        # A hang job has no target panic: every panic it causes is another bug.
+        other = bool(sig and ((st or {}).get("target_hang") or (target and sig != target)))
         for dpath in PANIC_DIRS:
             cand = dpath / rep
             if _exists(cand):
@@ -1965,7 +2395,14 @@ def advance_triage(s, d):
     # and kills us mid-run, and the launchd relaunch must not retry forever.
     s["triage_boots"] += 1
     advance_started = time.time()
-    if s["triage_boots"] > d["triage_max_boots"]:
+    # A hang triage is bounded by its own reboot budget (triage.py
+    # hang_max_reboots); every reboot is an advance, plus the advances that end
+    # without one (an executor error, the held-device reboot), so the advance
+    # cap must leave room for it or the campaign halts on a job still converging.
+    max_boots = d["triage_max_boots"]
+    if s.get("triage_hang"):
+        max_boots = max(max_boots, (d.get("hang_max_reboots") or tri.HANG_MAX_REBOOTS) + 20)
+    if s["triage_boots"] > max_boots:
         s["status"] = "halted"
         s["halt_reason"] = ("triage stuck on %s after %d boots (job %s)"
                             % (s.get("triage_bug_sig"), s["triage_boots"], job))
@@ -2034,9 +2471,17 @@ def advance_triage(s, d):
     if not verified:
         log("triage %s STUCK (%s): %s"
             % (job, kind, st.get("stuck_reason", "no verified culprit")))
-    if kind in tri.NO_CULPRIT_KINDS or kind == "hang":
-        if kind == "hang":
+    hang = bool(s.get("triage_hang"))
+    if hang:
+        # A hang triage: no signature, no bug inventory, never exhausted (the key
+        # is in hang_triaged, which is what keeps it from a second triage).
+        hang_result = finish_hang_triage(s, d, st, job, cfg)
+    elif kind in tri.NO_CULPRIT_KINDS or kind == "hang":
+        if kind == "hang" and d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
             bench_hang(s, job, cfg, st.get("hang_culprit"))
+        elif kind == "hang":
+            log("  the search kept hanging; NOT benching the hung program "
+                "(unverified; bench_hung_programs off)")
         else:
             log("  NOT benching: there is no culprit smaller than the whole ring")
         if sig and sig not in s.setdefault("exhausted_sigs", []):
@@ -2067,11 +2512,13 @@ def advance_triage(s, d):
     # The quarantine owns the disable/rotate decision, but the campaign still
     # records which signatures it has spent a triage on -- that is what `status`
     # reports and what makes a re-triage of the same bug visible.
-    if sig and sig not in s["suppressed_sigs"]:
+    if sig and not hang and sig not in s["suppressed_sigs"]:
         s["suppressed_sigs"].append(sig)
     s["phase"] = "fuzzing"
     s["triage_job"] = None
     s["triage_bug_sig"] = None
+    s["triage_hang"] = False
+    s.pop("triage_hang_program", None)
     s["triage_boots"] = 0
     # Every panic this job caused is filed. Without moving the watermark past
     # them, the next fuzzing crash would fingerprint them all again -- and if its
@@ -2080,9 +2527,10 @@ def advance_triage(s, d):
                                    _newest_report_mtime())
     (s.get("triage_seen") or {}).pop(job, None)
     save_state(s)
-    log("triage %s %s; bug %s %s; resuming fuzzing"
-        % (job, "COMPLETE" if verified else "STUCK", sig,
-           "benched (verified reproducer)" if verified
+    log("triage %s %s; %s %s %s; resuming fuzzing"
+        % (job, "COMPLETE" if verified else "STUCK", "hang" if hang else "bug", sig,
+           hang_result if hang
+           else "benched (verified reproducer)" if verified
            else "exhausted (%s)" % kind if sig in s.get("exhausted_sigs", [])
            else "benched (UNVERIFIED lead)"))
     # A second bug this job (or an earlier one) surfaced goes next, before fuzzing.
@@ -2100,6 +2548,8 @@ def ensure_running(s, cfg, d=None):
     # The running config must reflect the current quarantine state (a fresh
     # escalation or a rotation changed disable_syscalls). Apply before start/resume
     # so syz-manager reads it and FilterCandidates prunes the corpus accordingly.
+    if d is not None:
+        apply_known_hangs(s, d, cfg)
     try:
         apply_disabled(cfg, load_qstate(cfg))
     except RuntimeError as e:
@@ -2501,6 +2951,7 @@ def supervise(s, d, sid, budget):
     fuzzing = False
     last_et = s.get("last_exec_total")
     last_progress = time.time()
+    last_inspect = 0.0
     while True:
         # A stop request must not wait on the progress poll. Those are two very
         # different costs: inspect() talks to the manager over HTTP and is
@@ -2518,7 +2969,13 @@ def supervise(s, d, sid, budget):
         # it should be noticed in seconds, not at the next 10-minute poll.
         step = poll if fuzzing else min(poll, d.get("startup_poll_seconds",
                                                     DEFAULTS["startup_poll_seconds"]))
-        stop = wait_for_stop(s, d, min(step, max(1, budget - budget_spent(s, d))))
+        # The stuck-exec check is one `ps`, so it runs between polls: at the
+        # poll's pace a program wedged in the kernel went unseen for up to
+        # poll_seconds + exec_stuck_seconds (16 min on a VM, 2026-11-19).
+        chunk = step
+        if fuzzing:
+            chunk = min(step, d.get("stuck_check_seconds", DEFAULTS["stuck_check_seconds"]))
+        stop = wait_for_stop(s, d, min(chunk, max(1, budget - budget_spent(s, d))))
         if stop == "halted":
             # The halt lives in the FILE; without copying it here the loop's
             # next save_state wrote "running" back over it and the next boot
@@ -2533,10 +2990,20 @@ def supervise(s, d, sid, budget):
         if stop == "request":
             return "request"
 
+        if fuzzing and time.time() - last_inspect < step and budget_spent(s, d) < budget:
+            stuck = stuck_executor_seconds(d, sid)
+            if stuck:
+                log("hang: syz-executor has been in one exec for %ds (limit %ds) -- "
+                    "a program is wedged in the kernel"
+                    % (round(stuck), d.get("exec_stuck_seconds", DEFAULTS["exec_stuck_seconds"])))
+                return "hang"
+            continue
+
         s.update(load_state(s["name"]))
 
         info = inspect(sid)
         now = time.time()
+        last_inspect = now
         if not info.get("found") or not info.get("pid_alive"):
             if info.get("panic_evidence"):
                 return "crash"
@@ -2729,6 +3196,13 @@ def cmd_run(name):
         s["status"] = "running"
         s["phase"] = s.get("phase") or "fuzzing"
         log("campaign %r: first start" % name)
+    reason = settle_after_boot(name, d)
+    if reason:
+        s["status"] = "halted"
+        s["halt_reason"] = reason
+        save_state(s)
+        log("HALT: %s" % reason)
+        return
     set_activity(s, "booting", "reconciling the last boot")
     log("campaign %r starting: %d item(s), %s of %s clock, phase=%s"
         % (name, len(d["items"]),
@@ -2757,7 +3231,11 @@ def cmd_run(name):
         reconcile_triage_gap(s, d, gap_origin(s, last_save))
     else:
         end = reconcile_boot(s, d)
-        if end != RUN_ALIVE:          # a live manager was fuzzing all along
+        if s.pop("uncharged_reboot", None):
+            # The box rebooted to free the device before an item started: that
+            # time is not the item's (free_device_by_reboot, charge=False).
+            log("the reboot that freed the coverage device is charged to no item")
+        elif end != RUN_ALIVE:        # a live manager was fuzzing all along
             reconcile_gap(s, d, since=gap_origin(s, end if end is not None else last_save))
     s.pop("resumed_at", None)
 
@@ -2781,6 +3259,31 @@ def cmd_run(name):
             save_state(s)
             log("HALT: %s" % reason)
             return
+        # Before a manager is started or resumed, and before the next item is
+        # marked running and its clock stamped: an executor left holding the
+        # device means nothing can start on this boot. Also before the
+        # operator's requests are read -- the reboot would take them with it.
+        # Not while triaging: triage reboots for its own hung probes -- except
+        # before a job's first advance (triage_boots 0), when no probe has run:
+        # a held device then is fuzzing's, e.g. the hang a hang triage was
+        # started for, and every probe of the job would time out on it.
+        if ((s["phase"] != "triaging" or not s.get("triage_boots"))
+                and d.get("reboot_on_held_device", True)
+                and any(r.get("status") in ("pending", "running")
+                        for r in (s.get("items") or {}).values())):
+            held = executors_holding_device()
+            if held:
+                item = current_item(s, d)
+                running = bool(item) and s["items"].get(item["id"], {}).get("status") == "running"
+                reason = free_device_by_reboot(
+                    s, d, held,
+                    item_paths(name, item)["dir"] if item and d.get("layout") == "plan" else None,
+                    charge=running)
+                s["status"] = "halted"       # reached only when the reboot did not happen
+                s["halt_reason"] = reason
+                save_state(s)
+                log("HALT: %s" % reason)
+                return
         # The definition is re-read every pass (an item appended to it shows
         # up pending), and the operator's requests are taken once per pass:
         # whatever verbs were issued since, in order.
@@ -2987,6 +3490,8 @@ def cmd_run(name):
         # recurrence that needs confirming, or an escape, is triaged; a tolerated
         # recurrence is handled in place. See quarantine_decide.
         triaging = outcome == "crash" and handle_crash(s, d, info)
+        if outcome == "hang":
+            triaging = handle_hang_outcome(s, d, info)
         announce_incident(s)
         record_bug_line(s)
         save_state(s)
@@ -3003,6 +3508,292 @@ def cmd_run(name):
 # not start, anything unclassified -- would hit the next campaign too, so the
 # box stops there and waits for someone to look.
 BOX_MOVES_ON = ("user", "max_crashes", "triage")
+
+
+# --- rebooting the box -----------------------------------------------------------
+REBOOT_WAIT_SECONDS = 300           # how long to wait for shutdown to take the box down
+
+
+def request_reboot():
+    """Reboot the box (triage's REBOOT_CMD: sudo -n shutdown -r now). Returns
+    only when the reboot did not happen, with why -- sudo refused, or the box
+    was still up REBOOT_WAIT_SECONDS later. On success the shutdown takes this
+    process down; the agent's RunAtLoad brings the driver back after the boot."""
+    try:
+        p = subprocess.run(tri.REBOOT_CMD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, timeout=60)
+        ok, why = p.returncode == 0, (p.stdout or "").strip() or "exit %d" % p.returncode
+    except (OSError, subprocess.SubprocessError) as e:
+        ok, why = False, str(e)
+    if not ok:
+        return why
+    deadline = time.time() + REBOOT_WAIT_SECONDS
+    while time.time() < deadline:
+        time.sleep(5)
+    return "the box was still up %ds after `%s`" % (REBOOT_WAIT_SECONDS,
+                                                    " ".join(tri.REBOOT_CMD))
+
+
+def sudoers_hint():
+    me = getpass.getuser()
+    return ("Let %s reboot with no password: `%s ALL=(root) NOPASSWD: /sbin/shutdown -r now` "
+            "in /etc/sudoers.d/fuzz" % (me, me))
+
+
+# --- boot failures (Panic Medic) --------------------------------------------------
+# Every start of the driver on a new boot is written to run/boot-history.jsonl:
+# the PMU's boot-error counters, the NVRAM entries a failed boot leaves, the
+# newest panic report. macOS keeps its own record for a day at most (its
+# ResetCounter reports stop at 25), so when the Mac does end up in recoveryOS
+# this file is what shows the boots that led there.
+def boot_history_path():
+    return RUN_DIR / "boot-history.jsonl"
+
+
+def newest_panic_report():
+    """Name of the newest *.panic in the system's report folder, or None."""
+    try:
+        reports = [p for p in Path("/Library/Logs/DiagnosticReports").iterdir()
+                   if p.suffix == ".panic"]
+        return max(reports, key=lambda p: p.stat().st_mtime).name if reports else None
+    except OSError:
+        return None
+
+
+def record_boot(name, first, settled, waited):
+    """Append this boot to the history, once: a second campaign started on the
+    same boot adds nothing. Never raises -- a history that cannot be written
+    must not stop a campaign."""
+    boot = boot_epoch()
+    path = boot_history_path()
+    try:
+        last = None
+        if path.exists():
+            lines = path.read_text().splitlines()
+            last = json.loads(lines[-1]) if lines else None
+        if last and boot and abs((last.get("boot") or 0) - boot) < 5:
+            return
+        entry = {"at": now_iso(), "campaign": name, "boot": boot,
+                 "booted": timefmt.fmt_epoch(boot) if boot else None,
+                 "uptime_at_start": round(time.time() - boot) if boot else None,
+                 "since_previous_boot": round(boot - last["boot"])
+                 if last and boot and last.get("boot") else None,
+                 "counters_first": first, "counters_settled": settled, "waited": waited,
+                 "nvram": bootinfo.nvram_boot_vars(), "newest_panic": newest_panic_report()}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(entry, sort_keys=True) + "\n")
+    except (OSError, ValueError) as e:
+        log("boot history not written (%s): %s" % (path, e))
+
+
+def settle_after_boot(name, d):
+    """Wait for the boot-error counters to clear, record the boot, and return a
+    halt reason when too many boots in a row failed (else None).
+
+    The counters are normally zero by the time the driver starts: DumpPanic
+    clears them about ten seconds into a boot and the driver starts after login.
+    Non-zero means that has not happened yet -- or did not work -- and a panic
+    now would add to the count instead of starting from one."""
+    first = bootinfo.pmu_boot_counters()
+    if first is None:
+        record_boot(name, None, None, 0)
+        return None                     # not readable here: nothing to guard on
+    settled, waited = first, 0
+    limit = d.get("boot_settle_seconds", DEFAULTS["boot_settle_seconds"])
+    while (settled["panic"] or settled["fail"]) and waited < limit:
+        if not waited:
+            log("boot: the PMU still counts %d failed boot(s) (panic %d, stage %#x); waiting "
+                "up to %ds for macOS to clear it before touching the device"
+                % (settled["fail"], settled["panic"], settled["stage"], limit))
+        time.sleep(2)
+        waited += 2
+        now = bootinfo.pmu_boot_counters()
+        if now is None:
+            break
+        settled = now
+    record_boot(name, first, settled, waited)
+    worst = max(first["fail"], first["panic"])
+    fail_limit = d.get("boot_fail_limit", DEFAULTS["boot_fail_limit"])
+    if fail_limit and worst >= fail_limit:
+        return ("%d failed boots in a row (limit %d): one more panic may send the Mac to "
+                "recoveryOS, where nothing restarts the campaign. Look at %s, then "
+                "`fuzz-campaign.py resume %s`" % (worst, fail_limit, boot_history_path(), name))
+    if settled["panic"] or settled["fail"]:
+        log("boot: the counter still reads %d failed boot(s) after %ds; continuing"
+            % (settled["fail"], waited))
+    return None
+
+
+# --- a coverage device nothing can free ------------------------------------------
+# The executor holds /dev/pishi exclusively. A program wedged in a kernel call
+# leaves its executor alive -- uninterruptible, or just never finishing its exit
+# -- and every manager started after it dies on "open of kcov device failed".
+# Only a reboot frees the device, so that is what the driver does, BEFORE it
+# starts or resumes an item: an item that never got a manager does not get its
+# clock started either (set1_hooks_30m lost two items to this on 12/11, one to a
+# hang during fuzzing, one to an executor left behind when the previous item
+# ended).
+EXECUTOR_EXIT_GRACE = 20            # seconds a stopped session's executors get to exit
+
+
+def _ps_rows():
+    """[(pid, stat, command)] of every process, or None when ps itself failed."""
+    try:
+        p = subprocess.run(["/bin/ps", "-Ao", "pid,stat,command"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = (p.stdout or "").splitlines()[1:]
+    if not lines:
+        return None
+    rows = []
+    for line in lines:
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit():
+            rows.append((int(parts[0]), parts[1], parts[2]))
+    return rows
+
+
+def our_executors(rows=None):
+    """[(pid, stat, command)] of this tree's syz-executor processes: the built
+    binary, or a copy staged in an exec scratch dir (executor_name renames it,
+    so the path is what identifies it, not the name)."""
+    rows = _ps_rows() if rows is None else rows
+    built = str(REPO_ROOT / "bin") + "/"
+    staged = os.environ.get("SYZ_EXEC_SCRATCH", "/tmp").rstrip("/") + "/syz-exec-"
+    found = []
+    for pid, stat, cmd in rows or []:
+        argv0 = cmd.split(None, 1)[0] if cmd.strip() else ""
+        if argv0.startswith(staged) or (argv0.startswith(built)
+                                        and Path(argv0).name == "syz-executor"):
+            found.append((pid, stat, cmd))
+    return found
+
+
+def _leftover_executors():
+    """This tree's executors when nothing that would own them is running, else
+    None: ps failed (never act blind), or a manager or a standalone tool is up
+    and the executors are its own."""
+    rows = _ps_rows()
+    if rows is None:
+        return None
+    for _, _, cmd in rows:
+        argv0 = cmd.split(None, 1)[0] if cmd.strip() else ""
+        if Path(argv0).name in ("syz-manager",) + STANDALONE_FUZZERS:
+            return None
+    return our_executors(rows)
+
+
+def executors_holding_device(grace=EXECUTOR_EXIT_GRACE):
+    """Executors that hold the device and that nothing on this boot can remove.
+
+    Looked for when no manager or standalone tool is running, so any executor is
+    a leftover. Each is sent SIGKILL -- a stop does not always reap a program's
+    own `exec` child -- and gets `grace` seconds to exit; one wedged in a kernel
+    call (STAT U) only gets the wait, since a signal cannot reach it. Another
+    user's executor is not ours to kill or to reboot for. Returns the survivors
+    as [(pid, stat, command)]: empty in the normal case, at the cost of one ps."""
+    left = _leftover_executors()
+    if not left:
+        return []
+    ours = set()
+    for pid, stat, cmd in left:
+        if stat.startswith("U"):
+            ours.add(pid)
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            ours.add(pid)
+            log("leftover executor pid %d holds the coverage device -- killed (%s)"
+                % (pid, cmd[:60]))
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            log("leftover executor pid %d belongs to another user; left alone" % pid)
+    for _ in range(max(1, int(grace))):
+        if not ours:
+            return []
+        time.sleep(1)
+        left = _leftover_executors()
+        if not left:
+            return []                   # gone, or its owner showed up, or ps failed
+        left = [e for e in left if e[0] in ours]
+        if not left:
+            return []
+    return left
+
+
+def free_device_by_reboot(s, d, held, item_dir=None, charge=True):
+    """Executors nothing can kill hold the device: capture what they are blocked
+    in, then reboot. Returns only when the reboot did not happen, with the halt
+    reason; after a reboot the relaunched driver finds the device free.
+
+    charge=False when no item is running: the reboot is then nobody's overhead
+    (the executor is the previous item's), and the relaunch must not bill it to
+    the item that starts next."""
+    pids = [pid for pid, _, _ in held]
+    log("device held: executor pid(s) %s survived SIGKILL (STAT %s) and hold the "
+        "coverage device; only a reboot frees it"
+        % (", ".join(str(p) for p in pids), "/".join(st for _, st, _ in held)))
+    out = Path(item_dir or STATE_DIR) / "hangs" / time.strftime("%Y%m%d-%H%M%S")
+    # Best-effort and first: the stack names the kernel call, and it is gone
+    # after the reboot.
+    session("diagnose-hang", *pids, "--out", out)
+    s["device_reboots"] = s.get("device_reboots", 0) + 1
+    if not charge:
+        s["uncharged_reboot"] = True
+    set_activity(s, "rebooting", "to free the coverage device (pid %s)" % pids[0], save=False)
+    save_state(s)
+    log("rebooting to free the coverage device: %s" % " ".join(tri.REBOOT_CMD))
+    why = request_reboot()
+    s.pop("uncharged_reboot", None)
+    return ("executor pid(s) %s hold the coverage device and the box could not reboot "
+            "(%s). Reboot it, then `fuzz-campaign.py resume %s`. %s"
+            % (", ".join(str(p) for p in pids), why, s.get("name"), sudoers_hint()))
+
+
+# --- fresh boot ----------------------------------------------------------------
+# A campaign with "fresh_boot" (opt-in, `new --fresh-boot`) starts on a boot
+# nothing else has run on: before its first start the box reboots, and the agent,
+# relaunched by auto-login, finds the campaign still at the head of the queue.
+# A marker in run/ records when the reboot was asked for; a boot later than that
+# is the fresh one, so the campaign starts instead of rebooting again. Only a
+# campaign that has never started asks: one resuming after a panic is already
+# on a fresh boot, and rebooting again would only cost it time.
+
+
+def fresh_boot_marker(name):
+    return RUN_DIR / ("%s.fresh-boot" % name)
+
+
+def fresh_boot_needed(name, d, st):
+    """True when `name` asks for a fresh boot and this boot is not the one it asked for."""
+    if not d.get("fresh_boot") or st.get("status", "new") != "new":
+        return False
+    marker = read_json(fresh_boot_marker(name))
+    if not isinstance(marker, dict):
+        return True
+    if marker.get("result") == "failed":
+        return False                    # the reboot did not happen: start without it
+    boot = boot_epoch()
+    if boot is None:
+        return False                    # cannot tell; never reboot in a loop over it
+    return boot <= float(marker.get("asked") or 0)
+
+
+def reboot_for_fresh_boot(name):
+    """Reboot the box for `name`'s fresh boot. Returns only when the reboot did
+    not happen; the marker then says so, and the campaign starts without it."""
+    marker = fresh_boot_marker(name)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    write_json(marker, {"asked": time.time(), "result": "rebooting"})
+    why = request_reboot()
+    log("fresh boot for %s did not happen (%s); it starts on this boot. %s"
+        % (name, why, sudoers_hint()))
+    write_json(marker, {"asked": read_json(marker).get("asked"), "result": "failed",
+                        "why": why})
 
 
 def box_next_move(status, halt_reason):
@@ -3049,7 +3840,7 @@ def cmd_run_box(idle_seconds=10):
             continue
         waiting = False
         try:
-            _load_def(name)
+            d = _load_def(name)
         except ValueError as e:
             log("queue: %s cannot be read, dropped from the queue: %s" % (name, e))
             boxqueue.finish(qp, name, "error", str(e), now_iso())
@@ -3075,6 +3866,11 @@ def cmd_run_box(idle_seconds=10):
             time.sleep(idle_seconds)
             continue
         waiting = False
+        if fresh_boot_needed(name, d, st):
+            # Checked after the busy wait: a reboot would kill whatever holds the box.
+            log("box: %s asks for a fresh boot; rebooting before it starts" % name)
+            reboot_for_fresh_boot(name)
+            continue                    # still up: the marker says start without it
         log("box: running %s" % name)
         try:
             cmd_run(name)
@@ -3244,7 +4040,9 @@ def cmd_log(name, follow=False, lines=40, item=None, triage_job=None, kind=None)
 def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=None,
             min_free_gb=None, crashloop_limit=None, crashloop_min_execs=None,
             triage_max_boots=None, max_plateau_hours=None, reuse_known_culprits=None,
-            watch_window=None, force=False, strict=False, description=None, copy=None):
+            reuse_known_hangs=None,
+            watch_window=None, force=False, strict=False, description=None, copy=None,
+            fresh_boot=None):
     """Create campaigns/<name>/: campaign.json, state.json (new), README.md.
 
     The campaign references hand-written configs; it does not run them -- `install`
@@ -3279,7 +4077,7 @@ def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=Non
         plan = {"name": name, "description": (description or "").strip(),
                 "clock": planlib.DEFAULT_CLOCK,
                 "defaults": dict(planlib.DEFAULTS),
-                "items": [], "limits": {}, "watch_window": True}
+                "items": [], "limits": {}, "watch_window": True, "fresh_boot": False}
         plan["items"] = [{"config": c} for c in configs for _ in range(max(1, repeat))]
     for c in [it["config"] for it in plan["items"]]:
         cp = Path(c) if os.path.isabs(c) else REPO_ROOT / c
@@ -3302,8 +4100,12 @@ def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=Non
         plan["defaults"]["max_plateau_hours"] = max_plateau_hours
     if reuse_known_culprits is not None:
         plan["defaults"]["reuse_known_culprits"] = bool(reuse_known_culprits)
+    if reuse_known_hangs is not None:
+        plan["defaults"]["reuse_known_hangs"] = bool(reuse_known_hangs)
     if watch_window is not None:
         plan["watch_window"] = bool(watch_window)
+    if fresh_boot is not None:
+        plan["fresh_boot"] = bool(fresh_boot)
     for k, v in (("max_crashes", max_crashes), ("min_free_gb", min_free_gb),
                  ("crashloop_limit", crashloop_limit), ("crashloop_min_execs", crashloop_min_execs),
                  ("triage_max_boots", triage_max_boots)):
@@ -3324,6 +4126,7 @@ def cmd_new(name, configs, max_hours=None, repeat=1, clock=None, max_crashes=Non
     campaign_dir(name).mkdir(parents=True, exist_ok=True)
     write_json(campaign_path(name), plan)
     write_json(state_path(name), init_state(name))
+    fresh_boot_marker(name).unlink(missing_ok=True)   # an earlier campaign of this name
     log("created %s" % campaign_dir(name))
     cmd_plan_check(name, strict=strict)
     write_readme(name, p)
@@ -3421,7 +4224,9 @@ def readme_block(name, p, box, s=None):
              "%.1fh total on the `%s` clock%s." % (
                  name, timefmt.fmt(now_iso(), short=True), len(rows),
                  hours, p["clock"],
-                 "; benches known culprits at first sighting" if p["defaults"].get("reuse_known_culprits") else ""),
+                 ("; benches known culprits at first sighting" if p["defaults"].get("reuse_known_culprits") else "")
+                 + ("" if p["defaults"].get("reuse_known_hangs", True)
+                    else "; known hangs NOT benched at item start")),
              "", "| item | config | max h | syscalls | drift from box.json |", "|---|---|---|---|---|"]
     lines += ["| %s |" % " | ".join(r) for r in rows]
     lines += ["",
@@ -3866,6 +4671,10 @@ def status_lines(name, prev=None):
         total = benchable_syscalls(cfg)
         row("  quarantine", quarantine_summary(load_qstate(cfg),
                                                len(total) if total is not None else None))
+        known = (s.get("known_hangs_applied") or {}).get(str(cfg))
+        if known:
+            row("  known hangs", "%d benched at item start from bugs/known_hangs.json (%s)"
+                % (len(known), ", ".join(known)))
         # What the box actually did, not just how long it was up: on this target
         # a config can burn an hour of wall clock and execute very little. This
         # run's count (exec_total restarts with every manager) and the config's
@@ -4326,6 +5135,38 @@ def cmd_doctor(name):
 
     # A probe that hangs leaves an executor holding /dev/pishi until a reboot;
     # triage reboots by itself only if sudo lets this user run shutdown.
+    if d.get("fresh_boot"):
+        if can_reboot():
+            add("OK", "fresh_boot: the box reboots before this campaign's first start")
+        else:
+            add("WARN", "fresh_boot is set but %s cannot reboot with no password: the "
+                        "campaign will start on the current boot. Add to /etc/sudoers.d/fuzz: "
+                        "`%s ALL=(root) NOPASSWD: /sbin/shutdown -r now`" % (me, me))
+    counters = bootinfo.pmu_boot_counters()
+    if counters is None:
+        add("INFO", "boot-failure counters are not readable on this machine: no Panic "
+                    "Medic guard (boots are still recorded in %s)" % boot_history_path())
+    elif counters["fail"] or counters["panic"]:
+        add("WARN", "the PMU counts %d failed boot(s) right now (panic %d): macOS has not "
+                    "cleared it yet; the driver waits up to %ds for that, and halts at %d "
+                    "in a row" % (counters["fail"], counters["panic"],
+                                  d.get("boot_settle_seconds", DEFAULTS["boot_settle_seconds"]),
+                                  d.get("boot_fail_limit", DEFAULTS["boot_fail_limit"])))
+    else:
+        add("OK", "no failed boots on the PMU counter (Panic Medic guard: halts at %d in a "
+                  "row; boots are recorded in %s)"
+            % (d.get("boot_fail_limit", DEFAULTS["boot_fail_limit"]), boot_history_path()))
+    if not d.get("reboot_on_held_device", True):
+        add("INFO", "reboot_on_held_device is off: an executor stuck on the coverage "
+                    "device halts the campaign instead of rebooting the box")
+    elif can_reboot():
+        add("OK", "the box reboots by itself when a stuck executor holds the coverage "
+                  "device (limits.reboot_on_held_device: false turns that off)")
+    else:
+        add("WARN", "%s cannot reboot with no password: an executor stuck on the coverage "
+                    "device will halt the campaign until someone reboots. Add to "
+                    "/etc/sudoers.d/fuzz: `%s ALL=(root) NOPASSWD: /sbin/shutdown -r now`"
+            % (me, me))
     if can_reboot():
         add("OK", "triage can reboot after a hang (sudo -n %s)" % " ".join(tri.REBOOT_CMD[2:]))
     else:
@@ -4741,8 +5582,12 @@ def stop_campaign_session(name):
 
 
 # --- the reliable stop ------------------------------------------------------
+STANDALONE_FUZZERS = ("syz-gramcov", "syz-execprog")
+
+
 def box_busy():
-    """[(what, pid, cmd)] of processes actually driving the box.
+    """[(what, pid, cmd)] of processes actually driving the box: a campaign's
+    manager or supervisor, or a standalone tool on /dev/pishi (STANDALONE_FUZZERS).
 
     running_processes() substring-matches the whole command line. That is right
     for the stop paths, which filter again by binary path, and wrong here: a shell
@@ -4758,6 +5603,12 @@ def box_busy():
         base = Path(parts[0]).name if parts else ""
         if base == "syz-manager":
             out.append(("syz-manager", pid, cmd))
+            continue
+        # Tools that drive /dev/pishi on their own -- a grammar evaluation, a hand
+        # run -- whoever runs them. No campaign starts these, so one alive is
+        # always someone else's: starting beside it collides, rebooting kills it.
+        if base in STANDALONE_FUZZERS:
+            out.append((base, pid, cmd))
             continue
         # A supervisor is an interpreter (or the shebang'd script) running THIS
         # script's `run` subcommand. Requiring argv[0] to be one of those keeps a
@@ -5792,8 +6643,19 @@ def main():
     sp.add_argument("--reuse-known-culprits", action="store_const", const=True,
                     help="bench a bug's verified culprit at first sighting instead of "
                          "re-minimizing it (default: every item pays its own triage)")
+    sp.add_argument("--no-reuse-known-hangs", dest="reuse_known_hangs", action="store_const",
+                    const=False,
+                    help="do not bench the known-hangs list (bugs/known_hangs.json) at item "
+                         "start (default: every verified hang culprit's last call is benched "
+                         "wherever it is enabled)")
     sp.add_argument("--no-watch-window", dest="watch_window", action="store_const", const=False,
                     help="do not open a Terminal running `status -w` at each driver start")
+    sp.add_argument("--fresh-boot", dest="fresh_boot", action="store_const", const=True,
+                    help="the box reboots before this campaign's first start, so it begins on a "
+                         "boot nothing else has run on (needs passwordless `sudo shutdown -r` "
+                         "for the runner's user; default: no reboot)")
+    sp.add_argument("--no-fresh-boot", dest="fresh_boot", action="store_const", const=False,
+                    help="with --copy: do not reboot, even if the copied campaign did")
     sp.add_argument("--strict", action="store_true", help="treat drift from box.json as an error")
     sp.add_argument("-m", "--description", help="what this campaign is for; seeds campaigns/<name>/README.md")
     sp.add_argument("--force", action="store_true")
@@ -5948,9 +6810,10 @@ def main():
                 max_crashes=args.max_crashes, min_free_gb=args.min_free_gb,
                 crashloop_limit=args.crashloop_limit, crashloop_min_execs=args.crashloop_min_execs,
                 triage_max_boots=args.triage_max_boots, max_plateau_hours=args.max_plateau_hours,
-                reuse_known_culprits=args.reuse_known_culprits, watch_window=args.watch_window,
+                reuse_known_culprits=args.reuse_known_culprits,
+                reuse_known_hangs=args.reuse_known_hangs, watch_window=args.watch_window,
                 force=args.force, strict=args.strict, description=args.description,
-                copy=args.copy)
+                copy=args.copy, fresh_boot=args.fresh_boot)
     elif args.cmd == "readme":
         sys.exit(cmd_readme(args.name))
     elif args.cmd == "migrate":

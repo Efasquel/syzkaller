@@ -1103,12 +1103,13 @@ def orphan_executors(state=None):
     found = []
     for line in (out or "").splitlines()[1:]:
         line = line.strip()
-        if "syz-executor" not in line:
-            continue
         # Ours: the built binary, or -- with executor_name -- the copy staged
         # in an exec scratch dir. Matching the binary alone missed every staged
-        # executor, so their wedged `exec` children were never reaped.
-        if mine not in line and not _staged_executor(line.partition(" ")[2]):
+        # executor, so their wedged `exec` children were never reaped; and a
+        # staged copy is RENAMED (executor_name: bluetoothd), so it is the
+        # scratch path that identifies it, not the name.
+        if not (_staged_executor(line.partition(" ")[2])
+                or ("syz-executor" in line and mine in line)):
             continue
         pid_s, _, cmd = line.partition(" ")
         try:
@@ -1143,16 +1144,25 @@ def unkillable(pid):
     return proc_state(pid).startswith("U")
 
 
+# How long a SIGKILLed executor gets to actually exit. One second was not
+# enough: an executor torn down while its program was still inside the kernel
+# outlived it, the start went ahead, and the new executor died on a held device
+# (set1_hooks_30m, 12/11: "1 orphaned executor(s) survived the kill").
+ORPHAN_EXIT_WAIT = 15
+
+
 def reap_orphan_executors(state=None):
     """Free the coverage device by killing orphaned executors.
 
-    Returns (freed, wedged): how many died, and the pids that cannot be killed
-    at all. A non-empty `wedged` means no restart on this boot can succeed --
-    the device stays held until the machine reboots.
+    Returns (freed, stuck): how many died, and the pids nothing on this boot
+    can remove -- wedged in the kernel (STAT U), or still alive ORPHAN_EXIT_WAIT
+    seconds after SIGKILL. A non-empty `stuck` means no restart on this boot
+    can succeed -- the device stays held until the machine reboots.
     """
     orphans = orphan_executors(state)
     if not orphans:
         return 0, []
+    foreign = set()           # another user's: never signalled, so never "stuck"
     for pid, cmd in orphans:
         if unkillable(pid):
             continue          # signalling it is pointless; reported below
@@ -1161,12 +1171,19 @@ def reap_orphan_executors(state=None):
         try:
             os.kill(pid, signal.SIGKILL)
         except PermissionError:
+            foreign.add(pid)
             warn("  cannot kill pid %d (owned by another user); run as that "
                  "user or with sudo" % pid)
         except OSError:
             pass
-    time.sleep(1)
-    left = orphan_executors(state)
+    # Counted in polls, not wall time: each pass is one sleep and one ps. The
+    # whole wait is given even to a process in STAT U: a killed executor can sit
+    # in an uninterruptible call for a few seconds and then exit.
+    for _ in range(ORPHAN_EXIT_WAIT):
+        time.sleep(1)
+        left = [(pid, cmd) for pid, cmd in orphan_executors(state) if pid not in foreign]
+        if not left:
+            break
     wedged = [pid for pid, _ in left if unkillable(pid)]
     for pid in wedged:
         warn("executor pid %d is in uninterruptible sleep (STAT U): wedged inside "
@@ -1174,9 +1191,12 @@ def reap_orphan_executors(state=None):
              "will hold the coverage device until the machine REBOOTS." % pid)
     other = [pid for pid, _ in left if pid not in wedged]
     if other:
-        warn("%d orphaned executor(s) survived the kill: %s"
-             % (len(other), ", ".join(str(p) for p in other)))
-    return len(orphans) - len(left), wedged
+        warn("%d orphaned executor(s) still alive %ds after SIGKILL (STAT %s): %s. "
+             "They hold the coverage device until the machine REBOOTS."
+             % (len(other), ORPHAN_EXIT_WAIT,
+                "/".join(proc_state(p) or "?" for p in other),
+                ", ".join(str(p) for p in other)))
+    return len(orphans) - len(left) - len(foreign), wedged + other
 
 
 def _run_capture(cmd, timeout=90):
@@ -1690,8 +1710,8 @@ def cmd_start(cfg_arg, executors=None, allow_concurrent=False, force=False):
     # program turned into a halted campaign rather than a recovered one.
     _, wedged = reap_orphan_executors(None)
     if wedged:
-        die("cannot start: executor pid(s) %s are wedged in the kernel "
-            "(uninterruptible sleep) and still hold the coverage device. "
+        die("cannot start: executor pid(s) %s cannot be killed (wedged in the "
+            "kernel) and still hold the coverage device. "
             "syz-manager would die with \"open of kcov device failed "
             "(errno 16)\". Nothing on this boot can free it -- REBOOT the machine."
             % ", ".join(str(p) for p in wedged))
@@ -1936,8 +1956,8 @@ def cmd_resume(target, executors=None, allow_concurrent=False, force=False):
     # manager die at startup with EBUSY (see reap_orphan_executors).
     _, wedged = reap_orphan_executors(state)
     if wedged:
-        die("cannot resume: executor pid(s) %s are wedged in the kernel and hold "
-            "the coverage device; only a reboot frees it."
+        die("cannot resume: executor pid(s) %s cannot be killed (wedged in the "
+            "kernel) and hold the coverage device; only a reboot frees it."
             % ", ".join(str(p) for p in wedged))
     cfg = config_for_id(sid)
     if not cfg:
