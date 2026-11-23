@@ -4613,3 +4613,57 @@ class HungProgramTest(unittest.TestCase):
              mock.patch.object(fc, "bench_lead_program",
                                lambda *a: self.fail("benched with no program")):
             self.assertIsNone(fc.bench_hung_program(s, dict(fc.DEFAULTS), {"workdir": str(self.dir)}))
+
+
+class HangDetectionDefaultsTest(unittest.TestCase):
+    """Detection settings chosen from 190 runs on 2026-11-23: the longest healthy
+    exec_total stall was 107 s, and a poll costs ~0.1 s on a VM."""
+
+    def test_defaults(self):
+        self.assertEqual(fc.DEFAULTS["poll_seconds"], 60)
+        self.assertEqual(fc.DEFAULTS["hang_after_seconds"], 300)
+        self.assertEqual(fc.DEFAULTS["exec_stuck_seconds"], 300)
+        self.assertEqual(fc.DEFAULTS["results_commit_seconds"], 600)
+
+    def test_counter_detects_within_hang_after_plus_two_polls(self):
+        d = fc.DEFAULTS
+        self.assertLessEqual(d["hang_after_seconds"] + 2 * d["poll_seconds"], 7 * 60)
+
+
+class ResultsCommitThrottleTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _commits(self, every):
+        s = fc.init_state("camp")
+        s.update({"session_id": "sid", "current_config": "/x.cfg"})
+        d = dict(fc.DEFAULTS, hang_after_seconds=0, poll_seconds=0,
+                 stop_check_seconds=0.01, results_commit_seconds=every, name="camp")
+        base = {"found": True, "pid_alive": True, "run_started_epoch": time.time()}
+        seq = [dict(base, exec_total=n) for n in (100, 200, 300, 300)]
+        calls = []
+        with mock.patch.object(fc, "STATE_DIR", self.dir), \
+             mock.patch.object(fc, "load_state", lambda n: s), \
+             mock.patch.object(fc, "save_state", lambda st: None), \
+             mock.patch.object(fc, "brake_held", lambda n: None), \
+             mock.patch.object(fc, "inspect",
+                               lambda sid: seq.pop(0) if len(seq) > 1 else seq[0]), \
+             mock.patch.object(fc, "breaker", lambda *a: None), \
+             mock.patch.object(fc, "quarantine_rotate_due", lambda st: False), \
+             mock.patch.object(fc, "stuck_executor_seconds", lambda dd, sid=None: None), \
+             mock.patch.object(fc, "results_commit", lambda *a, **k: calls.append(a[2])), \
+             mock.patch.object(fc, "session", lambda *a, **k: (0, "")):
+            self.assertEqual(fc.supervise(s, d, "sid", budget=10 ** 9), "hang")
+        return calls
+
+    def test_every_poll_when_the_interval_is_zero(self):
+        self.assertEqual(self._commits(0), ["corpus"] * 3)
+
+    def test_not_before_the_interval(self):
+        """The (re)start already committed, so a run shorter than the interval
+        adds no corpus commit of its own."""
+        self.assertEqual(self._commits(10 ** 6), [])

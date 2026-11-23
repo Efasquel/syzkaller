@@ -125,8 +125,16 @@ CORE_GLOBS = ("*.kernel.core.gz", "*.kernel.core.log")
 # a campaign itself says (clock, max_hours, items) is lib/plan's format, with its
 # defaults there.
 DEFAULTS = {
-    "poll_seconds": 600,      # how often to check exec total (10 min)
-    "hang_after_seconds": 1800,  # frozen this long with manager alive => hang
+    # How often to ask the manager for exec total (one HTTP round trip; ~0.1 s on
+    # a VM, 2026-11-23). The frozen-counter check below only runs at a poll, so
+    # it detects in hang_after .. hang_after + 2*poll.
+    "poll_seconds": 60,
+    # exec_total frozen this long with the manager alive => hang. The longest
+    # healthy stall in 190 runs (87.5 h, box + VMs, 2026-11-23) was 107 s.
+    "hang_after_seconds": 300,
+    # How often a fuzzing run commits its corpus/coverage to the results repo
+    # (only when they moved). Was once per poll when a poll was 10 min.
+    "results_commit_seconds": 600,
     # Incidents (crash + hang) on ONE config before that config is abandoned and
     # the campaign moves to the next. It used to count the whole campaign and
     # halt it, so a crash-heavy first config starved every config after it.
@@ -2952,10 +2960,11 @@ def supervise(s, d, sid, budget):
     last_et = s.get("last_exec_total")
     last_progress = time.time()
     last_inspect = 0.0
+    last_results = time.time()      # the (re)start already committed
     while True:
         # A stop request must not wait on the progress poll. Those are two very
         # different costs: inspect() talks to the manager over HTTP and is
-        # deliberately infrequent (poll_seconds, 10 min by default), while
+        # deliberately infrequent (poll_seconds, 1 min by default), while
         # noticing a halt is one stat() of a local file. Sleeping the whole poll
         # in one go coupled them, so `halt` took up to ten minutes to be seen --
         # long enough to feel broken and to invite killing the driver instead,
@@ -3047,8 +3056,13 @@ def supervise(s, d, sid, budget):
         # handles by re-applying the config and resuming the same config.
         if quarantine_rotate_due(s):
             return "rotate"
-        # Commits only when the corpus or coverage moved (fuzz-results decides).
-        results_commit(s, d, "corpus", detach=True)
+        # Commits only when the corpus or coverage moved (fuzz-results decides),
+        # and at most every results_commit_seconds: a poll is now 1 min, and a
+        # commit (plus push) per poll would flood the results repo.
+        if now - last_results >= d.get("results_commit_seconds",
+                                       DEFAULTS["results_commit_seconds"]):
+            results_commit(s, d, "corpus", detach=True)
+            last_results = now
         if budget_spent(s, d) >= budget:
             return "budget"
         # breaker can trip mid-run (disk), so re-check each poll. Stop the manager
