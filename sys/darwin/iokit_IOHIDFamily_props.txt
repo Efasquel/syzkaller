@@ -1,0 +1,1132 @@
+# renamed with suffix _props from /Users/wan/fuzz-eval/store/grammars/IOHIDFamily/4c0eb82edb1bd902/iokit_IOHIDFamily.txt
+# diskext: 02c4804
+# kext: IOHIDFamily
+# uuid: 27E9E0DC5AAD3EBCBAD79552D1ACC9F5
+# kext-version: 2238.160.3.0.0
+# grammar-level: l3,l4
+# emitted: 2026-11-24T11:03:20Z
+
+resource io_connect_t_IOHIDEventServiceFastPathUserClient_props[io_connect_t]
+resource io_connect_t_IOHIDEventServiceUserClient_props[io_connect_t]
+resource io_connect_t_IOHIDLibUserClient_props[io_connect_t]
+resource io_connect_t_IOHIDUserClient_props[io_connect_t]
+resource io_connect_t_IOHIDParamUserClient_props[io_connect_t]
+resource io_connect_t_IOHIDEventSystemUserClient_props[io_connect_t]
+resource io_connect_t_IOHIDResourceDeviceUserClient_props[io_connect_t]
+
+syz_IOServiceOpen$AppleEmbeddedHIDEventService_IOHIDEventServiceFastPathUserClient_props(service ptr[in, string["AppleEmbeddedHIDEventService"]], type const[2], connection ptr[out, io_connect_t_IOHIDEventServiceFastPathUserClient_props])
+syz_IOServiceOpen$AppleUserHIDEventService_IOHIDEventServiceFastPathUserClient_props(service ptr[in, string["AppleUserHIDEventService"]], type const[2], connection ptr[out, io_connect_t_IOHIDEventServiceFastPathUserClient_props])
+syz_IOServiceOpen$IOHIDEventService_IOHIDEventServiceFastPathUserClient_props(service ptr[in, string["IOHIDEventService"]], type const[2], connection ptr[out, io_connect_t_IOHIDEventServiceFastPathUserClient_props])
+syz_IOServiceOpen$IOHIDEventDriver_IOHIDEventServiceFastPathUserClient_props(service ptr[in, string["IOHIDEventDriver"]], type const[2], connection ptr[out, io_connect_t_IOHIDEventServiceFastPathUserClient_props])
+syz_IOServiceOpen$AppleEmbeddedKeyboard_IOHIDEventServiceFastPathUserClient_props(service ptr[in, string["AppleEmbeddedKeyboard"]], type const[2], connection ptr[out, io_connect_t_IOHIDEventServiceFastPathUserClient_props])
+syz_IOServiceOpen$IOHIDEventRepairDriver_IOHIDEventServiceFastPathUserClient_props(service ptr[in, string["IOHIDEventRepairDriver"]], type const[2], connection ptr[out, io_connect_t_IOHIDEventServiceFastPathUserClient_props])
+syz_IOServiceOpen$IOHIDComplexEventDriver_IOHIDEventServiceFastPathUserClient_props(service ptr[in, string["IOHIDComplexEventDriver"]], type const[2], connection ptr[out, io_connect_t_IOHIDEventServiceFastPathUserClient_props])
+syz_IOServiceOpen$IOHIDEventDummyService_IOHIDEventServiceFastPathUserClient_props(service ptr[in, string["IOHIDEventDummyService"]], type const[2], connection ptr[out, io_connect_t_IOHIDEventServiceFastPathUserClient_props])
+syz_IOServiceOpen$AppleEmbeddedHIDEventService_IOHIDEventServiceUserClient_props(service ptr[in, string["AppleEmbeddedHIDEventService"]], type const[1702065507], connection ptr[out, io_connect_t_IOHIDEventServiceUserClient_props])
+syz_IOServiceOpen$AppleUserHIDEventService_IOHIDEventServiceUserClient_props(service ptr[in, string["AppleUserHIDEventService"]], type const[1702065507], connection ptr[out, io_connect_t_IOHIDEventServiceUserClient_props])
+syz_IOServiceOpen$IOHIDEventService_IOHIDEventServiceUserClient_props(service ptr[in, string["IOHIDEventService"]], type const[1702065507], connection ptr[out, io_connect_t_IOHIDEventServiceUserClient_props])
+syz_IOServiceOpen$IOHIDEventDriver_IOHIDEventServiceUserClient_props(service ptr[in, string["IOHIDEventDriver"]], type const[1702065507], connection ptr[out, io_connect_t_IOHIDEventServiceUserClient_props])
+syz_IOServiceOpen$AppleEmbeddedKeyboard_IOHIDEventServiceUserClient_props(service ptr[in, string["AppleEmbeddedKeyboard"]], type const[1702065507], connection ptr[out, io_connect_t_IOHIDEventServiceUserClient_props])
+syz_IOServiceOpen$IOHIDEventRepairDriver_IOHIDEventServiceUserClient_props(service ptr[in, string["IOHIDEventRepairDriver"]], type const[1702065507], connection ptr[out, io_connect_t_IOHIDEventServiceUserClient_props])
+syz_IOServiceOpen$IOHIDComplexEventDriver_IOHIDEventServiceUserClient_props(service ptr[in, string["IOHIDComplexEventDriver"]], type const[1702065507], connection ptr[out, io_connect_t_IOHIDEventServiceUserClient_props])
+syz_IOServiceOpen$IOHIDEventDummyService_IOHIDEventServiceUserClient_props(service ptr[in, string["IOHIDEventDummyService"]], type const[1702065507], connection ptr[out, io_connect_t_IOHIDEventServiceUserClient_props])
+syz_IOServiceOpen$IOHIDUserDevice_IOHIDLibUserClient_props(service ptr[in, string["IOHIDUserDevice"]], type const[4737348], connection ptr[out, io_connect_t_IOHIDLibUserClient_props])
+syz_IOServiceOpen$AppleUserHIDDevice_IOHIDLibUserClient_props(service ptr[in, string["AppleUserHIDDevice"]], type const[4737348], connection ptr[out, io_connect_t_IOHIDLibUserClient_props])
+syz_IOServiceOpen$IOHIDKeyboardEventDevice_IOHIDLibUserClient_props(service ptr[in, string["IOHIDKeyboardEventDevice"]], type const[4737348], connection ptr[out, io_connect_t_IOHIDLibUserClient_props])
+syz_IOServiceOpen$IOHIDDevice_IOHIDLibUserClient_props(service ptr[in, string["IOHIDDevice"]], type const[4737348], connection ptr[out, io_connect_t_IOHIDLibUserClient_props])
+syz_IOServiceOpen$IOHIDPointingEventDevice_IOHIDLibUserClient_props(service ptr[in, string["IOHIDPointingEventDevice"]], type const[4737348], connection ptr[out, io_connect_t_IOHIDLibUserClient_props])
+syz_IOServiceOpen$IOHIDPointingDevice_IOHIDLibUserClient_props(service ptr[in, string["IOHIDPointingDevice"]], type const[4737348], connection ptr[out, io_connect_t_IOHIDLibUserClient_props])
+syz_IOServiceOpen$IOHIDKeyboardDevice_IOHIDLibUserClient_props(service ptr[in, string["IOHIDKeyboardDevice"]], type const[4737348], connection ptr[out, io_connect_t_IOHIDLibUserClient_props])
+syz_IOServiceOpen$IOHIDDeviceShim_IOHIDLibUserClient_props(service ptr[in, string["IOHIDDeviceShim"]], type const[4737348], connection ptr[out, io_connect_t_IOHIDLibUserClient_props])
+syz_IOServiceOpen$IOHIDSystem_IOHIDUserClient_props(service ptr[in, string["IOHIDSystem"]], type const[0], connection ptr[out, io_connect_t_IOHIDUserClient_props])
+syz_IOServiceOpen$IOHIDSystem_IOHIDParamUserClient_props(service ptr[in, string["IOHIDSystem"]], type const[1], connection ptr[out, io_connect_t_IOHIDParamUserClient_props])
+syz_IOServiceOpen$IOHIDSystem_IOHIDEventSystemUserClient_props(service ptr[in, string["IOHIDSystem"]], type const[3], connection ptr[out, io_connect_t_IOHIDEventSystemUserClient_props])
+syz_IOServiceOpen$IOHIDResource_IOHIDResourceDeviceUserClient_props(service ptr[in, string["IOHIDResource"]], type int32, connection ptr[out, io_connect_t_IOHIDResourceDeviceUserClient_props])
+
+syz_IOConnectCallMethod$IOHIDLibUserClient_4_input_props {
+	scalar_0	int64[0:31]
+}
+syz_IOConnectCallMethod$IOHIDLibUserClient_5_input_props {
+	scalar_0	int64[0:31]
+	scalar_1	int64
+	scalar_2	int64
+}
+syz_IOConnectCallMethod$IOHIDLibUserClient_6_input_props {
+	scalar_0	int64[0:31]
+	scalar_1	int64
+}
+syz_IOConnectCallMethod$IOHIDLibUserClient_7_input_props {
+	scalar_0	int64[0:31]
+	scalar_1	int64
+}
+syz_IOConnectCallMethod$IOHIDLibUserClient_8_input_props {
+	scalar_0	int64[0:31]
+}
+syz_IOConnectCallMethod$IOHIDLibUserClient_9_input_props {
+	scalar_0	int64[0:31]
+}
+syz_IOConnectCallMethod$IOHIDLibUserClient_10_input_props {
+	scalar_0	int64
+	scalar_1	int64[1:65536]
+	scalar_2	int64
+}
+syz_IOConnectCallMethod$IOHIDLibUserClient_16_input_props {
+	scalar_0	int64[0:31]
+}
+syz_IOConnectCallMethod$IOHIDUserClient_3_inputStruct_props {
+	field_0	int32
+	field_4	int32
+	field_8	int16
+	field_a	int16
+	field_c	int16
+	field_e	int16
+	field_10	int32
+	field_14	int8
+	pad_15	array[int8, 1]
+	field_16	int8
+	field_17	int8
+	pad_18	array[int8, 18]
+	field_2a	int16
+	pad_2c	array[int8, 16]
+	field_3c	int32
+	field_40	int32
+	pad_44	array[int8, 4]
+}
+syz_IOConnectCallMethod$IOHIDUserClient_4_inputStruct_props {
+	field_0	int64
+	field_8	int64
+	field_10	int32
+	field_14	int32
+}
+syz_IOConnectCallMethod$IOHIDUserClient_6_inputStruct_props {
+	field_0	int16
+	field_2	int16
+	pad_4	array[int8, 4]
+}
+syz_IOConnectCallMethod$IOHIDUserClient_8_input_props {
+	scalar_0	int64[256:319]
+}
+syz_IOConnectCallMethod$IOHIDUserClient_9_input_props {
+	scalar_0	int64[256:319]
+	scalar_1	int64
+	scalar_2	int64
+	scalar_3	int64
+	scalar_4	int64
+}
+syz_IOConnectCallMethod$IOHIDUserClient_12_inputStruct_props {
+	field_0	int32
+	field_4	int64
+} [packed]
+syz_IOConnectCallMethod$IOHIDParamUserClient_3_inputStruct_props {
+	field_0	int32
+	field_4	int32
+	field_8	int16
+	field_a	int16
+	field_c	int16
+	field_e	int16
+	field_10	int32
+	field_14	int8
+	pad_15	array[int8, 1]
+	field_16	int8
+	field_17	int8
+	pad_18	array[int8, 18]
+	field_2a	int16
+	pad_2c	array[int8, 16]
+	field_3c	int32
+	field_40	int32
+	pad_44	array[int8, 4]
+}
+syz_IOConnectCallMethod$IOHIDParamUserClient_4_inputStruct_props {
+	field_0	int64
+	field_8	int64
+	field_10	int32
+	field_14	int32
+}
+syz_IOConnectCallMethod$IOHIDParamUserClient_5_input_0_flags_props = 1, 2, 3
+syz_IOConnectCallMethod$IOHIDParamUserClient_5_input_props {
+	scalar_0	flags[syz_IOConnectCallMethod$IOHIDParamUserClient_5_input_0_flags_props, int64]
+}
+syz_IOConnectCallMethod$IOHIDParamUserClient_8_input_props {
+	scalar_0	int64[256:319]
+}
+syz_IOConnectCallMethod$IOHIDParamUserClient_9_input_props {
+	scalar_0	int64[256:319]
+	scalar_1	int64
+	scalar_2	int64
+	scalar_3	int64
+	scalar_4	int64
+}
+syz_IOConnectCallMethod$IOHIDEventSystemUserClient_0_input_props {
+	scalar_0	int64
+	scalar_1	int64[0:65536]
+}
+
+# ===== grammar level l3: one call per recovered selector and variant, recovered arguments =====
+
+# IOHIDEventServiceFastPathUserClient
+syz_IOConnectCallMethod$IOHIDEventServiceFastPathUserClient_0_props(connection io_connect_t_IOHIDEventServiceFastPathUserClient_props, selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct ptr[in, IOHIDEventServiceFastPathUserClient_0_pdict_any_props], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDEventServiceFastPathUserClient_1_props(connection io_connect_t_IOHIDEventServiceFastPathUserClient_props, selector const[1], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDEventServiceFastPathUserClient_2_props(connection io_connect_t_IOHIDEventServiceFastPathUserClient_props, selector const[2], input ptr[in, array[int64, 2]], inputCnt const[2], inputStruct ptr[in, IOHIDFamily_osxml_dict_any_props], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, bytesize[outputStruct, int64]])
+# IOHIDEventServiceUserClient
+syz_IOConnectCallMethod$IOHIDEventServiceUserClient_0_props(connection io_connect_t_IOHIDEventServiceUserClient_props, selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDEventServiceUserClient_1_props(connection io_connect_t_IOHIDEventServiceUserClient_props, selector const[1], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDEventServiceUserClient_2_props(connection io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props, selector const[2], input ptr[in, array[int64, 2]], inputCnt const[2], inputStruct ptr[in, array[int8, 0:131071]], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, bytesize[outputStruct, int64]])
+syz_IOConnectCallMethod$IOHIDEventServiceUserClient_3_props(connection io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props, selector const[3], input ptr[in, array[int64, 3]], inputCnt const[3], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDEventServiceUserClient_4_props(connection io_connect_t_IOHIDEventServiceUserClient_props, selector const[4], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, IOHIDFamily_osxml_dict_any_props], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, bytesize[outputStruct, int64]])
+# IOHIDLibUserClient
+syz_IOConnectCallMethod$IOHIDLibUserClient_1_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[1], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_2_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[2], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_3_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[3], input ptr[in, array[int64, 2]], inputCnt const[2], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_4_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[4], input ptr[in, syz_IOConnectCallMethod$IOHIDLibUserClient_4_input_props], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_5_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[5], input ptr[in, syz_IOConnectCallMethod$IOHIDLibUserClient_5_input_props], inputCnt const[3], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_6_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[6], input ptr[in, syz_IOConnectCallMethod$IOHIDLibUserClient_6_input_props], inputCnt const[2], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_7_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[7], input ptr[in, syz_IOConnectCallMethod$IOHIDLibUserClient_7_input_props], inputCnt const[2], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_8_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[8], input ptr[in, syz_IOConnectCallMethod$IOHIDLibUserClient_8_input_props], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_9_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[9], input ptr[in, syz_IOConnectCallMethod$IOHIDLibUserClient_9_input_props], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_10_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[10], input ptr[in, syz_IOConnectCallMethod$IOHIDLibUserClient_10_input_props], inputCnt const[3], inputStruct ptr[in, array[int32, 1:1024]], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, bytesize[outputStruct, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_11_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[11], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct ptr[in, array[int8, 1:4096]], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_12_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[12], input ptr[in, array[int64, 3]], inputCnt const[3], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, bytesize[outputStruct, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_13_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[13], input ptr[in, array[int64, 3]], inputCnt const[3], inputStruct buffer[in], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_14_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[14], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 2]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_15_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[15], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, bytesize[outputStruct, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_16_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[16], input ptr[in, syz_IOConnectCallMethod$IOHIDLibUserClient_16_input_props], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_17_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[17], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDLibUserClient_18_props(connection io_connect_t_IOHIDLibUserClient_props, selector const[18], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+# IOHIDUserClient
+syz_IOConnectCallMethod$IOHIDUserClient_0_props(connection io_connect_t_IOHIDUserClient_props, selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_1_props(connection io_connect_t_IOHIDUserClient_props, selector const[1], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_2_props(connection io_connect_t_IOHIDUserClient_props, selector const[2], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_3_props(connection io_connect_t_IOHIDUserClient_props, selector const[3], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDUserClient_3_inputStruct_props], inputStructCnt const[72], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_4_props(connection io_connect_t_IOHIDUserClient_props, selector const[4], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDUserClient_4_inputStruct_props], inputStructCnt int32[0:4096], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_5_props(connection io_connect_t_IOHIDUserClient_props, selector const[5], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_6_props(connection io_connect_t_IOHIDUserClient_props, selector const[6], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDUserClient_6_inputStruct_props], inputStructCnt const[8], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_7_props(connection io_connect_t_IOHIDUserClient_props, selector const[7], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_8_props(connection io_connect_t_IOHIDUserClient_props, selector const[8], input ptr[in, syz_IOConnectCallMethod$IOHIDUserClient_8_input_props], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_9_props(connection io_connect_t_IOHIDUserClient_props, selector const[9], input ptr[in, syz_IOConnectCallMethod$IOHIDUserClient_9_input_props], inputCnt const[5], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_10_props(connection io_connect_t_IOHIDUserClient_props, selector const[10], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_11_props(connection io_connect_t_IOHIDUserClient_props, selector const[11], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_12_props(connection io_connect_t_IOHIDUserClient_props, selector const[12], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDUserClient_12_inputStruct_props], inputStructCnt const[12], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+# IOHIDParamUserClient
+syz_IOConnectCallMethod$IOHIDParamUserClient_3_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[3], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDParamUserClient_3_inputStruct_props], inputStructCnt const[72], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDParamUserClient_4_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[4], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDParamUserClient_4_inputStruct_props], inputStructCnt int32[0:4096], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDParamUserClient_5_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[5], input ptr[in, syz_IOConnectCallMethod$IOHIDParamUserClient_5_input_props], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDParamUserClient_6_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[6], input ptr[in, array[int64, 2]], inputCnt const[2], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDParamUserClient_7_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[7], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDParamUserClient_8_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[8], input ptr[in, syz_IOConnectCallMethod$IOHIDParamUserClient_8_input_props], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDParamUserClient_9_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[9], input ptr[in, syz_IOConnectCallMethod$IOHIDParamUserClient_9_input_props], inputCnt const[5], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDParamUserClient_10_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[10], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDParamUserClient_11_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[11], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+# IOHIDEventSystemUserClient
+syz_IOConnectCallMethod$IOHIDEventSystemUserClient_0_props(connection io_connect_t_IOHIDEventSystemUserClient_props, selector const[0], input ptr[in, syz_IOConnectCallMethod$IOHIDEventSystemUserClient_0_input_props], inputCnt const[2], inputStruct intptr[0:0], inputStructCnt const[0], output ptr[inout, array[int64, 1]], outputCnt ptr[inout, len[output, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDEventSystemUserClient_1_props(connection io_connect_t_IOHIDEventSystemUserClient_props, selector const[1], input ptr[in, array[int64, 2]], inputCnt const[2], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDEventSystemUserClient_2_props(connection io_connect_t_IOHIDEventSystemUserClient_props, selector const[2], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+# IOHIDResourceDeviceUserClient
+syz_IOConnectCallMethod$IOHIDResourceDeviceUserClient_0_props(connection io_connect_t_IOHIDResourceDeviceUserClient_props, selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct ptr[in, IOHIDResourceDeviceUserClient_0_pdict_any_props], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDResourceDeviceUserClient_1_props(connection io_connect_t_IOHIDResourceDeviceUserClient_props, selector const[1], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDResourceDeviceUserClient_2_props(connection io_connect_t_IOHIDResourceDeviceUserClient_props, selector const[2], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct buffer[in], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDResourceDeviceUserClient_3_props(connection io_connect_t_IOHIDResourceDeviceUserClient_props, selector const[3], input ptr[in, array[int64, 2]], inputCnt const[2], inputStruct buffer[in], inputStructCnt bytesize[inputStruct], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDResourceDeviceUserClient_4_props(connection io_connect_t_IOHIDResourceDeviceUserClient_after_IOHIDResourceDeviceUserClient_1_props, selector const[4], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDResourceDeviceUserClient_5_props(connection io_connect_t_IOHIDResourceDeviceUserClient_props, selector const[5], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+
+syz_IOConnectCallMethod$IOHIDUserClient_2_steer_input_props {
+	scalar_0	const[0, int64]
+}
+syz_IOConnectCallMethod$IOHIDUserClient_3_steer_inputStruct_4_flags_props = 0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27
+syz_IOConnectCallMethod$IOHIDUserClient_3_steer_inputStruct_props {
+	field_0	int32
+	field_4	flags[syz_IOConnectCallMethod$IOHIDUserClient_3_steer_inputStruct_4_flags_props, int32]
+	field_8	int16
+	field_a	int16
+	field_c	int16
+	field_e	int16
+	field_10	int32
+	field_14	const[0, int8]
+	pad_15	array[int8, 1]
+	field_16	const[1, int8]
+	field_17	const[0, int8]
+	pad_18	array[int8, 18]
+	field_2a	int16
+	pad_2c	array[int8, 16]
+	field_3c	int32
+	field_40	int32
+	pad_44	array[int8, 4]
+}
+syz_IOConnectCallMethod$IOHIDUserClient_4_steer_inputStruct_props {
+	field_0	const[0, int64]
+	field_8	const[0, int64]
+	field_10	int32
+	field_14	int32
+}
+syz_IOConnectCallMethod$IOHIDParamUserClient_3_steer_inputStruct_4_flags_props = 0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27
+syz_IOConnectCallMethod$IOHIDParamUserClient_3_steer_inputStruct_props {
+	field_0	int32
+	field_4	flags[syz_IOConnectCallMethod$IOHIDParamUserClient_3_steer_inputStruct_4_flags_props, int32]
+	field_8	int16
+	field_a	int16
+	field_c	int16
+	field_e	int16
+	field_10	int32
+	field_14	const[0, int8]
+	pad_15	array[int8, 1]
+	field_16	const[1, int8]
+	field_17	const[0, int8]
+	pad_18	array[int8, 18]
+	field_2a	int16
+	pad_2c	array[int8, 16]
+	field_3c	int32
+	field_40	int32
+	pad_44	array[int8, 4]
+}
+syz_IOConnectCallMethod$IOHIDParamUserClient_4_steer_inputStruct_props {
+	field_0	const[0, int64]
+	field_8	const[0, int64]
+	field_10	int32
+	field_14	int32
+}
+syz_IOConnectCallMethod$IOHIDEventSystemUserClient_2_steer_input_0_flags_props = 2, 3, 6, 17
+syz_IOConnectCallMethod$IOHIDEventSystemUserClient_2_steer_input_props {
+	scalar_0	flags[syz_IOConnectCallMethod$IOHIDEventSystemUserClient_2_steer_input_0_flags_props, int64]
+}
+
+# ===== grammar level l4: overlay on l3: one steered call per handler that branches on named values =====
+
+# IOHIDEventServiceFastPathUserClient
+# IOHIDEventServiceUserClient
+# IOHIDLibUserClient
+# IOHIDUserClient
+syz_IOConnectCallMethod$IOHIDUserClient_2_steer_props(connection io_connect_t_IOHIDUserClient_props, selector const[2], input ptr[in, syz_IOConnectCallMethod$IOHIDUserClient_2_steer_input_props], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_3_steer_props(connection io_connect_t_IOHIDUserClient_props, selector const[3], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDUserClient_3_steer_inputStruct_props], inputStructCnt const[72], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDUserClient_4_steer_props(connection io_connect_t_IOHIDUserClient_props, selector const[4], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDUserClient_4_steer_inputStruct_props], inputStructCnt int32[0:4096], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+# IOHIDParamUserClient
+syz_IOConnectCallMethod$IOHIDParamUserClient_3_steer_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[3], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDParamUserClient_3_steer_inputStruct_props], inputStructCnt const[72], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+syz_IOConnectCallMethod$IOHIDParamUserClient_4_steer_props(connection io_connect_t_IOHIDParamUserClient_props, selector const[4], input intptr[0:0], inputCnt const[0], inputStruct ptr[in, syz_IOConnectCallMethod$IOHIDParamUserClient_4_steer_inputStruct_props], inputStructCnt int32[0:4096], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+# IOHIDEventSystemUserClient
+syz_IOConnectCallMethod$IOHIDEventSystemUserClient_2_steer_props(connection io_connect_t_IOHIDEventSystemUserClient_props, selector const[2], input ptr[in, syz_IOConnectCallMethod$IOHIDEventSystemUserClient_2_steer_input_props], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]])
+# IOHIDResourceDeviceUserClient
+
+IOHIDFamily_osxml_keys_props = "default", "oversized", "AppleEmbeddedHIDEventService", "Orientation", "Placement", "IOFastPathHIDService", "PhysicalDeviceUniqueID", "IOFastPathHIDAccelService", "accel", "IOFastPathHIDGyroService", "gyro", "IOFastPathHIDButtonService", "buttons", "IOFastPathHIDLEDService", "LEDConstellationElements", "leds", "element", "output", "IOFastPathUserClient", "IOUserClientDefaultLocking", "IOUserClientDefaultLockingSetProperties", "IOUserClientDefaultLockingSingleThreadExternalMethod", "IOUserClientEntitlements", "IOHIDUserDevice", "Privileged", "HIDVirtualDevice", "HIDDefaultBehavior", "Transport", "Virtual", "Manufacturer", "Product", "VendorID", "ProductID", "VersionNumber", "SerialNumber", "VendorIDSource", "CountryCode", "ReportInterval", "LocationID", "ReportDescriptor", "AppleUserHIDDevice", "IOServiceDEXTEntitlements", "RegisterService", "HIDDKStart", "RequestTimeout", "DebugState", "SetReportCount", "SetReportFailCount", "SetReportTimeoutCount", "SetReportTime", "GetReportCount", "GetReportFailCount", "GetReportTimeoutCount", "GetReportTime", "InputReportCount", "InputReportTime", "hid_dtrace_debug", "IOHIDEventServiceFastPathUserClient", "SharedMemorySize", "IOUserClientMessageAppSuspended", "FastPathHasEntitlement", "FastPathMotionEventEntitlement", "opened", "openedByClient", "copycount", "errcount", "suspendcount", "QueueSize", "IOHIDKeyboardEventDevice", "HIDCompatibilityInterface", "HIDResetPointer", "Apple", "IOHIDEventServiceUserClient", "hidq_force_usage_pair", "hidq_size", "EventQueue", "EnqueueEventCount", "LastEventTime", "LastEventType", "LastDroppedEventTime", "DroppedEventCount", "IOHIDOOBReportDescriptor", "IOHIDLibUserClient", "root", "ExtendedData", "ProtectedAccess", "HIDDeviceAccessEntitlement", "PrimaryUsage", "PrimaryUsagePage", "IOResources", "IOConsoleUsersSeed", "secureprocess", "console", "local", "GameControllerSupportedHIDDevice", "IOHIDDeviceForceInterfaceRematch", "TimeSyncEnabled", "MaxReportBufferCount", "ReportBufferEntrySize", "true", "false", "MaxEnqueueReportSize", "SetReportCnt", "SetReportErrCnt", "GetReportCnt", "GetReportErrCnt", "EventQueueMap", "ClientSuspended", "ClientOpened", "ClientSeized", "ClientOptions", "MaxInputReportSize", "data", "IOHIDAsyncReportQueue", "IOHIDDevice", "RequiresTCCAuthorization", "container", "interfaceElementArrays", "MultipleInterfaceEnabled", "interfaces", "interface", "Elements", "IOReportLegend", "IOReportLegendPublic", "DeviceUsagePairs", "CFBundleIdentifier", "CFBundleIdentifierKernel", "IOClass", "DeviceUsagePage", "Bluetooth", "none", "DeviceUsage", "ModelNumber", "MaxOutputReportSize", "MaxFeatureReportSize", "ReportPoolSize", "HIDRelaySupport", "bInterfaceProtocol", "BootProtocol", "Authenticated", "IORegistryEntryID", "IOName", "IOUserClientCrossEndianCompatible", "HIDRMDeviceState", "Allowed", "Denied", "Approving", "RelayServiceInterfaceActive", "InputReportElements", "BluetoothLowEnergy", "HIDPointerResolution", "IOHIDEventService", "DeviceOpenedByEventSystem", "HIDTimeSyncProperties", "BLETimesyncInfo", "isApprovedCarPlayDeviceHIDRMDeviceState", "IOHIDEventQueue", "head", "tail", "EnqueueErrorCount", "numEntries", "entrySize", "UsagePercentHist", "IOHIDElementProcessor", "childEvents", "event", "dict", "IOHIDEventType", "Cookie", "UsagePage", "Usage", "Children", "child", "children", "IOHIDRootElementProcessor", "collection", "IOHIDAccelElementProcessor", "SupportsAccelEvents", "SampleInterval", "subevent", "IOHIDGyroElementProcessor", "SupportsGyroEvents", "IOHIDThumbstickElementProcessor", "SupportsMultiAxisPointerEvents", "IOHIDButtonElementProcessor", "MultiBit", "SupportsButtonEvents", "ButtonPressThreshold", "ButtonReleaseThreshold", "IOHIDForceSensorElementProcessor", "PhysicalMin", "PhysicalMax", "SupportsForceEvents", "IOHIDProximityElementProcessor", "SupportsProximityEvents", "IOHIDLEDConstellationElementProcessor", "SupportsLEDConstellation", "IOHIDElementContainer", "AppleUserHIDEventService", "EventType", "MaxFIFOEvents", "ReportLatency", "SniffControl", "SensorProperties", "touchCancelElement", "DeviceModeElement", "DigitizerSurfaceSwitch", "ReportRate", "Transducers", "ParentCollection", "Digitizer", "GestureCharacterStateElement", "Gesture", "Unicode", "SurfaceDimensions", "SensorPropertySupported", "KeyboardEnabled", "KeyboardEnabledByEvent", "SupportsGlobeKey", "GameControllerFormFitting", "KeyboardEnabledEvent", "HIDPointerAccelerationType", "HIDScrollAccelerationType", "GameControllerType", "DigitizerCharacterGestureState", "SupportsInk", "SupportedHIDEventMask", "SupportedKeyboardUsagePairs", "SupportedVendorUsagePairs", "Biometric", "GameControllerPointer", "MultiAxisPointer", "Keyboard", "Accel", "Gyro", "Temperature", "Compass", "RelativePointer", "DeviceOrientation", "Scroll", "PrimaryVendorMessage", "ChildVendorMessage", "HIDDeviceParameters", "IOHIDDeviceElementContainer", "IOHIDevice", "HIDKind", "HIDInterfaceID", "HIDDeviceEventID", "HIDSubinterfaceID", "HIDEventServiceProperties", "HIDParameters", "HIDResetKeyboard", "HIDScrollReset", "HIDResetLEDs", "IOHIDElement", "IOHIDElementPrivate", "ElementCookie", "Type", "ReportID", "VariableSize", "CollectionType", "Size", "ReportSize", "ReportCount", "Flags", "ScaledMax", "ScaledMin", "Unit", "UnitExponent", "HasNullState", "HasPreferredState", "IsNonLinear", "IsRelative", "IsWrapping", "IsArray", "VendorSpecific", "Name", "ValueLocation", "DuplicateIndex", "IOHIDInterface", "ReportAvailableCalls", "ReportAvailableRuns", "CreatedBuffers", "ReleasedBuffers", "HIDSupportsPointerAcceleration", "HIDSupportsScrollAcceleration", "SupportsIOFastPath", "IsSpatialBluetoothHID", "UniformTypeIdentifiers", "SupportsHIDInputTopology", "entitlements", "subArray", "AppleVendorSupported", "DeviceTypeHint", "Headset", "Unknown", "StandardType", "HIDKeyboardLayoutValue", "HIDDebug", "DisplayIntegrated", "HIDScrollResolution", "HIDPointerButtonCount", "HIDKeyboardSupportedModifiers", "HIDKeyboardKeysDefined", "HIDKeyboardSupportsDoNotDisturbKey", "HIDKeyboardSupportsEscKey", "alt_sender_id", "IOHIDClientData", "debug", "IOHIDAction", "IOHIDActionQueue", "IOHIDProviderPropertyMerger", "IOProviderMergeProperties", "EventElementCollection", "DigitizerTransducer", "TransducerState", "IOHIDEventDriver", "IOHIDDeviceShim", "IOHIDPointingEventDevice", "AbsoluteAxisBoundsRemovalPercentage", "BlessedUsagePairs", "Width", "Height", "DigitizerCollectionDispatch", "collectionDispatch", "GameControllerCapabilities", "AxisCapabilities", "Legacy", "HeartRate", "HIDMouseAcceleration", "HIDMouseScrollAcceleration", "HIDPointerAcceleration", "HIDScrollAcceleration", "BatchInterval", "BlessedUsagePage", "BlessedUsage", "PrimaryVendorUsages", "PrimaryVendorEvents", "LastReportTime", "AppleEmbeddedKeyboard", "KeyboardUsageMap", "IOHIDEventRepairDriver", "ProductIDArray", "ProductIDMask", "IOUserClientClass", "IOProviderClass", "IOKitDebug", "IOHIDEvent", "IOHIDEventSource", "IOHIDTestTimeSyncService", "TestFactor", "Active", "IOHIDReportElementQueue", "status", "IOHIDComplexEventDriver", "ElementProcessors", "HIDProcessorPropertyAccess", "requests", "HIDProcessorID", "HIDProcessorPropertyKey", "HIDProcessorPropertyValue", "processor", "IOHIDTimeSyncService", "matching", "tsTimestamp", "tsEvent", "IOHIDBTCETimeSyncService", "debugSerializer", "CEInterval", "CEHorizon", "CECount", "CEOffset", "CEMachTime", "prev", "first", "anchorDict", "Anchors", "AnchorErrorCount", "BLETimesyncMachAbsoluteTime", "BLETimesyncConnectionEventCount", "BLETimesyncConnectionEventOffset", "BLETimesyncConnectionInterval", "IOHIDConsumer", "IOHIKeyboard", "IOHIDKeyboard", "HIDFKeyMode", "alt_handler_id", "IOHIDPointing", "HIDPointerAccelerationTable", "HIDScrollAccelerationTable", "HIDScrollAccelerationTableX", "HIDScrollAccelerationTableY", "HIDScrollAccelerationTableZ", "HIDScrollReportRate", "HIDScrollMouseButton", "HIDScrollResolutionX", "HIDScrollResolutionY", "HIDScrollResolutionZ", "IOFastPathField", "IOFastPathFieldKey"
+
+IOHIDFamily_osxml_int_props {
+	o	stringnoz["<integer>"]
+	v	fmt[hex, int32]
+	c	stringnoz["</integer>"]
+} [packed]
+
+IOHIDFamily_osxml_str_props {
+	o	stringnoz["<string>"]
+	v	stringnoz[IOHIDFamily_osxml_keys_props]
+	c	stringnoz["</string>"]
+} [packed]
+
+IOHIDFamily_osxml_b64c_props = 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x2b, 0x2f
+
+IOHIDFamily_osxml_b64q_props {
+	a	flags[IOHIDFamily_osxml_b64c_props, int8]
+	b	flags[IOHIDFamily_osxml_b64c_props, int8]
+	c	flags[IOHIDFamily_osxml_b64c_props, int8]
+	d	flags[IOHIDFamily_osxml_b64c_props, int8]
+} [packed]
+
+IOHIDFamily_osxml_data_props {
+	o	stringnoz["<data>"]
+	v	array[IOHIDFamily_osxml_b64q_props, 1:64]
+	c	stringnoz["</data>"]
+} [packed]
+
+IOHIDFamily_osxml_bool_props [
+	t	stringnoz["<true/>"]
+	f	stringnoz["<false/>"]
+] [varlen]
+
+IOHIDFamily_osxml_scalar_props [
+	i	IOHIDFamily_osxml_int_props
+	b	IOHIDFamily_osxml_bool_props
+	s	IOHIDFamily_osxml_str_props
+	d	IOHIDFamily_osxml_data_props
+] [varlen]
+
+IOHIDFamily_osxml_arr1_props {
+	o	stringnoz["<array>"]
+	e	array[IOHIDFamily_osxml_scalar_props, 0:4]
+	c	stringnoz["</array>"]
+} [packed]
+
+IOHIDFamily_osxml_ent1_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz[IOHIDFamily_osxml_keys_props]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_scalar_props
+} [packed]
+
+IOHIDFamily_osxml_dict1_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDFamily_osxml_ent1_props, 0:4]
+	c	stringnoz["</dict>"]
+} [packed]
+
+IOHIDFamily_osxml_value_props [
+	x	IOHIDFamily_osxml_scalar_props
+	a	IOHIDFamily_osxml_arr1_props
+	d	IOHIDFamily_osxml_dict1_props
+] [varlen]
+
+IOHIDFamily_osxml_ent_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz[IOHIDFamily_osxml_keys_props]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+
+IOHIDFamily_osxml_dict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDFamily_osxml_ent_props, 0:6]
+	c	string["</dict>"]
+} [packed]
+
+
+IOHIDFamily_osxml_bint_props {
+	h	const[0x04000020, int32]
+	v	int32
+	hi	const[0, int32]
+} [packed]
+
+IOHIDFamily_osxml_bbool_props [
+	t	const[0x0b000001, int32]
+	f	const[0x0b000000, int32]
+] [varlen]
+
+IOHIDFamily_osxml_bstr_props {
+	n	len[v, int32:24]
+	t	const[0x09, int32:7]
+	e	const[0, int32:1]
+	v	stringnoz[IOHIDFamily_osxml_keys_props]
+} [packed, align[4]]
+
+IOHIDFamily_osxml_bdata_props {
+	n	len[v, int32:24]
+	t	const[0x0a, int32:7]
+	e	const[0, int32:1]
+	v	array[int8, 0:64]
+} [packed, align[4]]
+
+IOHIDFamily_osxml_bscalar_props [
+	i	IOHIDFamily_osxml_bint_props
+	b	IOHIDFamily_osxml_bbool_props
+	s	IOHIDFamily_osxml_bstr_props
+	d	IOHIDFamily_osxml_bdata_props
+] [varlen]
+
+IOHIDFamily_osxml_btail_props {
+	kw	const[0x08000001, int32]
+	k	const[0, int32]
+	v	const[0x8b000000, int32]
+} [packed]
+
+IOHIDFamily_osxml_barr1_props {
+	h	const[0x2000001, int32]
+	e	array[IOHIDFamily_osxml_bscalar_props, 0:4]
+	t	const[0x8b000000, int32]
+} [packed]
+
+IOHIDFamily_osxml_bkey_props {
+	n	len[k, int32:24]
+	t	const[0x08, int32:7]
+	e	const[0, int32:1]
+	k	string[IOHIDFamily_osxml_keys_props]
+} [packed, align[4]]
+
+IOHIDFamily_osxml_bent1_props {
+	k	IOHIDFamily_osxml_bkey_props
+	v	IOHIDFamily_osxml_bscalar_props
+} [packed]
+
+IOHIDFamily_osxml_bdict1_props {
+	h	const[0x1000001, int32]
+	e	array[IOHIDFamily_osxml_bent1_props, 0:4]
+	t	IOHIDFamily_osxml_btail_props
+} [packed]
+
+IOHIDFamily_osxml_bvalue_props [
+	x	IOHIDFamily_osxml_bscalar_props
+	a	IOHIDFamily_osxml_barr1_props
+	d	IOHIDFamily_osxml_bdict1_props
+] [varlen]
+
+IOHIDFamily_osxml_bent_props {
+	k	IOHIDFamily_osxml_bkey_props
+	v	IOHIDFamily_osxml_bvalue_props
+} [packed]
+
+IOHIDFamily_osxml_bdict_props {
+	sig	const[0xd3, int32]
+	h	const[0x81000001, int32]
+	e	array[IOHIDFamily_osxml_bent_props, 0:6]
+	t	IOHIDFamily_osxml_btail_props
+} [packed]
+
+IOHIDFamily_osxml_dict_any_props [
+	x	IOHIDFamily_osxml_dict_props
+	b	IOHIDFamily_osxml_bdict_props
+] [varlen]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["FastPathHasEntitlement"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_k1_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["FastPathMotionEventEntitlement"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_e_props [
+	k0	IOHIDEventServiceFastPathUserClient_0_pdict_k0_props
+	k1	IOHIDEventServiceFastPathUserClient_0_pdict_k1_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDEventServiceFastPathUserClient_0_pdict_e_props, 0:5]
+	c	string["</dict>"]
+} [packed]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_bk0_props {
+	kw	const[0x8000017, int32]
+	k	stringnoz["FastPathHasEntitlement"]
+	kz	array[const[0, int8], 2]
+	v	IOHIDFamily_osxml_bvalue_props
+} [packed]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_bk1_props {
+	kw	const[0x800001f, int32]
+	k	stringnoz["FastPathMotionEventEntitlement"]
+	kz	array[const[0, int8], 2]
+	v	IOHIDFamily_osxml_bvalue_props
+} [packed]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_be_props [
+	k0	IOHIDEventServiceFastPathUserClient_0_pdict_bk0_props
+	k1	IOHIDEventServiceFastPathUserClient_0_pdict_bk1_props
+	g	IOHIDFamily_osxml_bent_props
+] [varlen]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_b_props {
+	h	const[0x81000001, int32]
+	e	array[IOHIDEventServiceFastPathUserClient_0_pdict_be_props, 0:5]
+	t	IOHIDFamily_osxml_btail_props
+} [packed]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_bin_props {
+	sig	const[0xd3, int32]
+	d	IOHIDEventServiceFastPathUserClient_0_pdict_b_props
+} [packed]
+
+IOHIDEventServiceFastPathUserClient_0_pdict_any_props [
+	x	IOHIDEventServiceFastPathUserClient_0_pdict_props
+	b	IOHIDEventServiceFastPathUserClient_0_pdict_bin_props
+] [varlen]
+
+IOHIDResourceDeviceUserClient_0_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["CountryCode"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k1_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["LocationID"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k2_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["Manufacturer"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_str_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k3_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["Privileged"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_bool_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k4_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["Product"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_str_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k5_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["ProductID"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k6_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["ReportDescriptor"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_data_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k7_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["ReportInterval"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k8_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["SerialNumber"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_str_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k9_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["Transport"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_str_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k10_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["VendorID"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k11_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["VendorIDSource"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_k12_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["VersionNumber"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_e_props [
+	k0	IOHIDResourceDeviceUserClient_0_pdict_k0_props
+	k1	IOHIDResourceDeviceUserClient_0_pdict_k1_props
+	k2	IOHIDResourceDeviceUserClient_0_pdict_k2_props
+	k3	IOHIDResourceDeviceUserClient_0_pdict_k3_props
+	k4	IOHIDResourceDeviceUserClient_0_pdict_k4_props
+	k5	IOHIDResourceDeviceUserClient_0_pdict_k5_props
+	k6	IOHIDResourceDeviceUserClient_0_pdict_k6_props
+	k7	IOHIDResourceDeviceUserClient_0_pdict_k7_props
+	k8	IOHIDResourceDeviceUserClient_0_pdict_k8_props
+	k9	IOHIDResourceDeviceUserClient_0_pdict_k9_props
+	k10	IOHIDResourceDeviceUserClient_0_pdict_k10_props
+	k11	IOHIDResourceDeviceUserClient_0_pdict_k11_props
+	k12	IOHIDResourceDeviceUserClient_0_pdict_k12_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIDResourceDeviceUserClient_0_pdict_props {
+	o	stringnoz["<dict>"]
+	r6	IOHIDResourceDeviceUserClient_0_pdict_k6_props
+	e	array[IOHIDResourceDeviceUserClient_0_pdict_e_props, 0:10]
+	c	string["</dict>"]
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk0_props {
+	kw	const[0x800000c, int32]
+	k	stringnoz["CountryCode"]
+	kz	array[const[0, int8], 1]
+	v	IOHIDFamily_osxml_bint_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk1_props {
+	kw	const[0x800000b, int32]
+	k	stringnoz["LocationID"]
+	kz	array[const[0, int8], 2]
+	v	IOHIDFamily_osxml_bint_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk2_props {
+	kw	const[0x800000d, int32]
+	k	stringnoz["Manufacturer"]
+	kz	array[const[0, int8], 4]
+	v	IOHIDFamily_osxml_bstr_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk3_props {
+	kw	const[0x800000b, int32]
+	k	stringnoz["Privileged"]
+	kz	array[const[0, int8], 2]
+	v	IOHIDFamily_osxml_bbool_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk4_props {
+	kw	const[0x8000008, int32]
+	k	stringnoz["Product"]
+	kz	array[const[0, int8], 1]
+	v	IOHIDFamily_osxml_bstr_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk5_props {
+	kw	const[0x800000a, int32]
+	k	stringnoz["ProductID"]
+	kz	array[const[0, int8], 3]
+	v	IOHIDFamily_osxml_bint_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk6_props {
+	kw	const[0x8000011, int32]
+	k	stringnoz["ReportDescriptor"]
+	kz	array[const[0, int8], 4]
+	v	IOHIDFamily_osxml_bdata_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk7_props {
+	kw	const[0x800000f, int32]
+	k	stringnoz["ReportInterval"]
+	kz	array[const[0, int8], 2]
+	v	IOHIDFamily_osxml_bint_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk8_props {
+	kw	const[0x800000d, int32]
+	k	stringnoz["SerialNumber"]
+	kz	array[const[0, int8], 4]
+	v	IOHIDFamily_osxml_bstr_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk9_props {
+	kw	const[0x800000a, int32]
+	k	stringnoz["Transport"]
+	kz	array[const[0, int8], 3]
+	v	IOHIDFamily_osxml_bstr_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk10_props {
+	kw	const[0x8000009, int32]
+	k	stringnoz["VendorID"]
+	kz	array[const[0, int8], 4]
+	v	IOHIDFamily_osxml_bint_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk11_props {
+	kw	const[0x800000f, int32]
+	k	stringnoz["VendorIDSource"]
+	kz	array[const[0, int8], 2]
+	v	IOHIDFamily_osxml_bint_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bk12_props {
+	kw	const[0x800000e, int32]
+	k	stringnoz["VersionNumber"]
+	kz	array[const[0, int8], 3]
+	v	IOHIDFamily_osxml_bint_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_be_props [
+	k0	IOHIDResourceDeviceUserClient_0_pdict_bk0_props
+	k1	IOHIDResourceDeviceUserClient_0_pdict_bk1_props
+	k2	IOHIDResourceDeviceUserClient_0_pdict_bk2_props
+	k3	IOHIDResourceDeviceUserClient_0_pdict_bk3_props
+	k4	IOHIDResourceDeviceUserClient_0_pdict_bk4_props
+	k5	IOHIDResourceDeviceUserClient_0_pdict_bk5_props
+	k6	IOHIDResourceDeviceUserClient_0_pdict_bk6_props
+	k7	IOHIDResourceDeviceUserClient_0_pdict_bk7_props
+	k8	IOHIDResourceDeviceUserClient_0_pdict_bk8_props
+	k9	IOHIDResourceDeviceUserClient_0_pdict_bk9_props
+	k10	IOHIDResourceDeviceUserClient_0_pdict_bk10_props
+	k11	IOHIDResourceDeviceUserClient_0_pdict_bk11_props
+	k12	IOHIDResourceDeviceUserClient_0_pdict_bk12_props
+	g	IOHIDFamily_osxml_bent_props
+] [varlen]
+
+IOHIDResourceDeviceUserClient_0_pdict_b_props {
+	h	const[0x81000001, int32]
+	r6	IOHIDResourceDeviceUserClient_0_pdict_bk6_props
+	e	array[IOHIDResourceDeviceUserClient_0_pdict_be_props, 0:10]
+	t	IOHIDFamily_osxml_btail_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_bin_props {
+	sig	const[0xd3, int32]
+	d	IOHIDResourceDeviceUserClient_0_pdict_b_props
+} [packed]
+
+IOHIDResourceDeviceUserClient_0_pdict_any_props [
+	x	IOHIDResourceDeviceUserClient_0_pdict_props
+	b	IOHIDResourceDeviceUserClient_0_pdict_bin_props
+] [varlen]
+
+# --- ordered calls (scripts/ordered_calls.py): a consumer's connection is the
+# sub-type its setter's Conn twin returns, so syzkaller runs the setter first.
+resource io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props[io_connect_t_IOHIDEventServiceUserClient_props]
+resource io_connect_t_IOHIDResourceDeviceUserClient_after_IOHIDResourceDeviceUserClient_1_props[io_connect_t_IOHIDResourceDeviceUserClient_props]
+
+syz_IOConnectCallMethodConn$IOHIDEventServiceUserClient_0_props(connection io_connect_t_IOHIDEventServiceUserClient_props, selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props
+syz_IOConnectCallMethodConn$IOHIDResourceDeviceUserClient_1_props(connection io_connect_t_IOHIDResourceDeviceUserClient_props, selector const[1], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDResourceDeviceUserClient_after_IOHIDResourceDeviceUserClient_1_props
+
+AppleEmbeddedHIDEventService_IOHIDEventServiceUserClient_openreq_props {
+	name	ptr[in, string["AppleEmbeddedHIDEventService"]]
+	type	const[1702065507, int32]
+}
+
+AppleUserHIDEventService_IOHIDEventServiceUserClient_openreq_props {
+	name	ptr[in, string["AppleUserHIDEventService"]]
+	type	const[1702065507, int32]
+}
+
+IOHIDEventService_IOHIDEventServiceUserClient_openreq_props {
+	name	ptr[in, string["IOHIDEventService"]]
+	type	const[1702065507, int32]
+}
+
+IOHIDEventDriver_IOHIDEventServiceUserClient_openreq_props {
+	name	ptr[in, string["IOHIDEventDriver"]]
+	type	const[1702065507, int32]
+}
+
+AppleEmbeddedKeyboard_IOHIDEventServiceUserClient_openreq_props {
+	name	ptr[in, string["AppleEmbeddedKeyboard"]]
+	type	const[1702065507, int32]
+}
+
+IOHIDEventRepairDriver_IOHIDEventServiceUserClient_openreq_props {
+	name	ptr[in, string["IOHIDEventRepairDriver"]]
+	type	const[1702065507, int32]
+}
+
+IOHIDComplexEventDriver_IOHIDEventServiceUserClient_openreq_props {
+	name	ptr[in, string["IOHIDComplexEventDriver"]]
+	type	const[1702065507, int32]
+}
+
+IOHIDEventDummyService_IOHIDEventServiceUserClient_openreq_props {
+	name	ptr[in, string["IOHIDEventDummyService"]]
+	type	const[1702065507, int32]
+}
+
+IOHIDResource_IOHIDResourceDeviceUserClient_openreq_props {
+	name	ptr[in, string["IOHIDResource"]]
+	type	int32
+}
+
+syz_IOServiceOpenCall$IOHIDEventServiceUserClient_0_via_AppleEmbeddedHIDEventService_IOHIDEventServiceUserClient_props(req ptr[in, AppleEmbeddedHIDEventService_IOHIDEventServiceUserClient_openreq_props], selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props
+syz_IOServiceOpenCall$IOHIDEventServiceUserClient_0_via_AppleUserHIDEventService_IOHIDEventServiceUserClient_props(req ptr[in, AppleUserHIDEventService_IOHIDEventServiceUserClient_openreq_props], selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props
+syz_IOServiceOpenCall$IOHIDEventServiceUserClient_0_via_IOHIDEventService_IOHIDEventServiceUserClient_props(req ptr[in, IOHIDEventService_IOHIDEventServiceUserClient_openreq_props], selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props
+syz_IOServiceOpenCall$IOHIDEventServiceUserClient_0_via_IOHIDEventDriver_IOHIDEventServiceUserClient_props(req ptr[in, IOHIDEventDriver_IOHIDEventServiceUserClient_openreq_props], selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props
+syz_IOServiceOpenCall$IOHIDEventServiceUserClient_0_via_AppleEmbeddedKeyboard_IOHIDEventServiceUserClient_props(req ptr[in, AppleEmbeddedKeyboard_IOHIDEventServiceUserClient_openreq_props], selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props
+syz_IOServiceOpenCall$IOHIDEventServiceUserClient_0_via_IOHIDEventRepairDriver_IOHIDEventServiceUserClient_props(req ptr[in, IOHIDEventRepairDriver_IOHIDEventServiceUserClient_openreq_props], selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props
+syz_IOServiceOpenCall$IOHIDEventServiceUserClient_0_via_IOHIDComplexEventDriver_IOHIDEventServiceUserClient_props(req ptr[in, IOHIDComplexEventDriver_IOHIDEventServiceUserClient_openreq_props], selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props
+syz_IOServiceOpenCall$IOHIDEventServiceUserClient_0_via_IOHIDEventDummyService_IOHIDEventServiceUserClient_props(req ptr[in, IOHIDEventDummyService_IOHIDEventServiceUserClient_openreq_props], selector const[0], input ptr[in, array[int64, 1]], inputCnt const[1], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDEventServiceUserClient_after_IOHIDEventServiceUserClient_0_props
+syz_IOServiceOpenCall$IOHIDResourceDeviceUserClient_1_via_IOHIDResource_IOHIDResourceDeviceUserClient_props(req ptr[in, IOHIDResource_IOHIDResourceDeviceUserClient_openreq_props], selector const[1], input intptr[0:0], inputCnt const[0], inputStruct intptr[0:0], inputStructCnt const[0], output intptr[0:0], outputCnt ptr[inout, const[0, int32]], outputStruct intptr[0:0], outputStructCnt ptr[inout, const[0, int64]]) io_connect_t_IOHIDResourceDeviceUserClient_after_IOHIDResourceDeviceUserClient_1_props
+
+# ===== set-properties channel: setProperties(OSObject*) overrides =====
+syz_IORegistryEntrySetCFProperties$AppleUserHIDDevice_props(name ptr[in, string["AppleUserHIDDevice"]], props ptr[in, IOHIDFamily_osxml_dict_props], len bytesize[props])
+syz_IORegistryEntrySetCFProperties$AppleUserHIDEventService_props(name ptr[in, string["AppleUserHIDEventService"]], props ptr[in, IOHIDFamily_osxml_dict_props], len bytesize[props])
+syz_IORegistryEntrySetCFProperties$IOHIDComplexEventDriver_props(name ptr[in, string["IOHIDComplexEventDriver"]], props ptr[in, IOHIDComplexEventDriver_props_pdict_props], len bytesize[props])
+syz_IORegistryEntrySetCFProperties$IOHIDEventDriver_props(name ptr[in, string["IOHIDEventDriver"]], props ptr[in, IOHIDEventDriver_props_pdict_props], len bytesize[props])
+syz_IORegistryEntrySetCFProperties$IOHIDEventService_props(name ptr[in, string["IOHIDEventService"]], props ptr[in, IOHIDEventService_props_pdict_props], len bytesize[props])
+syz_IOConnectSetCFProperties$IOHIDEventServiceFastPathUserClient_props(port io_connect_t_IOHIDEventServiceFastPathUserClient_props, props ptr[in, IOHIDFamily_osxml_dict_props], len bytesize[props])
+syz_IOConnectSetCFProperties$IOHIDEventServiceUserClient_props(port io_connect_t_IOHIDEventServiceUserClient_props, props ptr[in, IOHIDFamily_osxml_dict_props], len bytesize[props])
+syz_IOConnectSetCFProperties$IOHIDLibUserClient_props(port io_connect_t_IOHIDLibUserClient_props, props ptr[in, IOHIDLibUserClient_props_pdict_props], len bytesize[props])
+syz_IOConnectSetCFProperties$IOHIDParamUserClient_props(port io_connect_t_IOHIDParamUserClient_props, props ptr[in, IOHIDParamUserClient_props_pdict_props], len bytesize[props])
+syz_IOConnectSetCFProperties$IOHIDResourceDeviceUserClient_props(port io_connect_t_IOHIDResourceDeviceUserClient_props, props ptr[in, IOHIDFamily_osxml_dict_props], len bytesize[props])
+syz_IORegistryEntrySetCFProperties$IOHIDSystem_props(name ptr[in, string["IOHIDSystem"]], props ptr[in, IOHIDSystem_props_pdict_props], len bytesize[props])
+syz_IOConnectSetCFProperties$IOHIDUserClient_props(port io_connect_t_IOHIDUserClient_props, props ptr[in, IOHIDFamily_osxml_dict_props], len bytesize[props])
+syz_IORegistryEntrySetCFProperties$IOHIDevice_props(name ptr[in, string["IOHIDevice"]], props ptr[in, IOHIDevice_props_pdict_props], len bytesize[props])
+syz_IORegistryEntrySetCFProperties$IOHIKeyboard_props(name ptr[in, string["IOHIKeyboard"]], props ptr[in, IOHIKeyboard_props_pdict_props], len bytesize[props])
+
+IOHIDComplexEventDriver_props_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["HIDDeviceParameters"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDComplexEventDriver_props_pdict_k1_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["HIDProcessorPropertyAccess"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDComplexEventDriver_props_pdict_e_props [
+	k0	IOHIDComplexEventDriver_props_pdict_k0_props
+	k1	IOHIDComplexEventDriver_props_pdict_k1_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIDComplexEventDriver_props_pdict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDComplexEventDriver_props_pdict_e_props, 0:5]
+	c	string["</dict>"]
+} [packed]
+
+IOHIDEventDriver_props_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["BatchInterval"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_k1_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["DigitizerCharacterGestureState"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_k2_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["DigitizerSurfaceSwitch"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_k3_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["HIDDeviceParameters"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_k4_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["KeyboardEnabled"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_k5_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["KeyboardEnabledByEvent"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_k6_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["KeyboardEnabledEvent"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_k7_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["MaxFIFOEvents"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_k8_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["ReportInterval"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_k9_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["SniffControl"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventDriver_props_pdict_e_props [
+	k0	IOHIDEventDriver_props_pdict_k0_props
+	k1	IOHIDEventDriver_props_pdict_k1_props
+	k2	IOHIDEventDriver_props_pdict_k2_props
+	k3	IOHIDEventDriver_props_pdict_k3_props
+	k4	IOHIDEventDriver_props_pdict_k4_props
+	k5	IOHIDEventDriver_props_pdict_k5_props
+	k6	IOHIDEventDriver_props_pdict_k6_props
+	k7	IOHIDEventDriver_props_pdict_k7_props
+	k8	IOHIDEventDriver_props_pdict_k8_props
+	k9	IOHIDEventDriver_props_pdict_k9_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIDEventDriver_props_pdict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDEventDriver_props_pdict_e_props, 0:10]
+	c	string["</dict>"]
+} [packed]
+
+IOHIDEventService_props_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["HIDDeviceParameters"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDEventService_props_pdict_e_props [
+	k0	IOHIDEventService_props_pdict_k0_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIDEventService_props_pdict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDEventService_props_pdict_e_props, 0:4]
+	c	string["</dict>"]
+} [packed]
+
+IOHIDLibUserClient_props_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["GameControllerSupportedHIDDevice"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDLibUserClient_props_pdict_k1_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["IOHIDDeviceForceInterfaceRematch"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDLibUserClient_props_pdict_k2_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["MaxReportBufferCount"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDLibUserClient_props_pdict_k3_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["ReportBufferEntrySize"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDLibUserClient_props_pdict_k4_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["TimeSyncEnabled"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDLibUserClient_props_pdict_e_props [
+	k0	IOHIDLibUserClient_props_pdict_k0_props
+	k1	IOHIDLibUserClient_props_pdict_k1_props
+	k2	IOHIDLibUserClient_props_pdict_k2_props
+	k3	IOHIDLibUserClient_props_pdict_k3_props
+	k4	IOHIDLibUserClient_props_pdict_k4_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIDLibUserClient_props_pdict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDLibUserClient_props_pdict_e_props, 0:8]
+	c	string["</dict>"]
+} [packed]
+
+IOHIDParamUserClient_props_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["HIDUseKeyswitch"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDParamUserClient_props_pdict_e_props [
+	k0	IOHIDParamUserClient_props_pdict_k0_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIDParamUserClient_props_pdict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDParamUserClient_props_pdict_e_props, 0:4]
+	c	string["</dict>"]
+} [packed]
+
+IOHIDSystem_props_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["DisplayTickle"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDSystem_props_pdict_k1_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["HIDKeyboardGlobalModifiers"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDSystem_props_pdict_k2_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["HIDParameters"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDSystem_props_pdict_k3_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["IOHIDActivityUserIdle"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_int_props
+} [packed]
+
+IOHIDSystem_props_pdict_e_props [
+	k0	IOHIDSystem_props_pdict_k0_props
+	k1	IOHIDSystem_props_pdict_k1_props
+	k2	IOHIDSystem_props_pdict_k2_props
+	k3	IOHIDSystem_props_pdict_k3_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIDSystem_props_pdict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDSystem_props_pdict_e_props, 0:7]
+	c	string["</dict>"]
+} [packed]
+
+IOHIDevice_props_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["HIDDeviceParameters"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIDevice_props_pdict_e_props [
+	k0	IOHIDevice_props_pdict_k0_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIDevice_props_pdict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIDevice_props_pdict_e_props, 0:4]
+	c	string["</dict>"]
+} [packed]
+
+IOHIKeyboard_props_pdict_k0_props {
+	ko	stringnoz["<key>"]
+	k	stringnoz["HIDDeviceParameters"]
+	kc	stringnoz["</key>"]
+	v	IOHIDFamily_osxml_value_props
+} [packed]
+
+IOHIKeyboard_props_pdict_e_props [
+	k0	IOHIKeyboard_props_pdict_k0_props
+	g	IOHIDFamily_osxml_ent_props
+] [varlen]
+
+IOHIKeyboard_props_pdict_props {
+	o	stringnoz["<dict>"]
+	e	array[IOHIKeyboard_props_pdict_e_props, 0:4]
+	c	string["</dict>"]
+} [packed]

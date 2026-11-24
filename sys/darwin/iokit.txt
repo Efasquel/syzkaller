@@ -24,6 +24,13 @@ syz_IOServiceOpenCall(req ptr[in, iokit_open_req], selector int32, input ptr[in,
 syz_IOServiceOpenNewest(dep io_connect_t, name ptr[in, string], typ int32, port ptr[out, io_connect_t])
 syz_IOConnectCallAsyncMethod(port io_connect_t, selector int32, input ptr[in, array[int64]], inputCnt len[input], inputStruct buffer[in], inputStructCnt len[inputStruct], output ptr[in, array[int64]], outputCnt ptr[inout, len[output, int32]], outputStruct buffer[out], outputStructCnt ptr[inout, len[outputStruct, int64]])
 
+# Set properties on a connection or on a service: io_connect_set_properties and
+# io_registry_entry_set_properties parse the buffer with the sized OSUnserializeXML
+# (XML or OSSerializeBinary) and hand the object to the entry's setProperties
+# override. The service form matches the class name like syz_IOServiceOpen.
+syz_IOConnectSetCFProperties(port io_connect_t, props ptr[in, array[int8]], len bytesize[props])
+syz_IORegistryEntrySetCFProperties(name ptr[in, string], props ptr[in, array[int8]], len bytesize[props])
+
 syz_IOConnectTrap0(port io_connect_t, index int32)
 syz_IOConnectTrap1(port io_connect_t, index int32, p1 intptr)
 syz_IOConnectTrap2(port io_connect_t, index int32, p1 intptr, p2 intptr)

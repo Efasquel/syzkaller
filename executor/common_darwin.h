@@ -4,6 +4,8 @@
 #include <string.h>
 #include <mach/mach.h>
 
+#include <CoreFoundation/CoreFoundation.h>
+
 struct async_reference {
 	mach_port_t port;
 	void (*fptr)(void);
@@ -82,6 +84,67 @@ static long __attribute__((unused)) syz_IOServiceClose(volatile long arg)
 {
 	io_connect_t port = (io_connect_t)arg;
 	return IOServiceClose(port);
+}
+
+// IOConnectSetCFProperties / IORegistryEntrySetCFProperties take a CF object, so the
+// plist the grammar produced (XML, NUL-terminated) is parsed here with CoreFoundation
+// and re-serialized by IOKitLib; the kernel then hands the object to the entry's
+// setProperties override. Bytes CF cannot parse are sent as an OSData.
+static CFTypeRef syz_plist_from_bytes(const char* buf, size_t len)
+{
+	while (len > 0 && buf[len - 1] == 0)
+		len--;
+	CFDataRef d = CFDataCreate(kCFAllocatorDefault, (const UInt8*)buf, len);
+	if (d == NULL)
+		return NULL;
+	CFTypeRef obj = CFPropertyListCreateWithData(kCFAllocatorDefault, d, kCFPropertyListImmutable, NULL, NULL);
+	if (obj == NULL)
+		return d;
+	CFRelease(d);
+	return obj;
+}
+
+static long __attribute__((unused)) syz_IOConnectSetCFProperties(volatile long port, volatile long props, volatile long len)
+{
+	if ((const char*)props == NULL)
+		return -1;
+	CFTypeRef obj = syz_plist_from_bytes((const char*)props, (size_t)len);
+	if (obj == NULL)
+		return -1;
+	kern_return_t kr = IOConnectSetCFProperties((io_connect_t)port, obj);
+	CFRelease(obj);
+	if (kr != kIOReturnSuccess) {
+		errno = kr;
+		return -1;
+	}
+	return 0;
+}
+
+static long __attribute__((unused)) syz_IORegistryEntrySetCFProperties(volatile long name, volatile long props, volatile long len)
+{
+	const char* service_name = (const char*)name;
+	if (service_name == NULL || (const char*)props == NULL)
+		return -1;
+	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service_name));
+	if (!service)
+		service = syz_service_by_walk(service_name);
+	if (!service) {
+		errno = ENOENT;
+		return -1;
+	}
+	CFTypeRef obj = syz_plist_from_bytes((const char*)props, (size_t)len);
+	if (obj == NULL) {
+		IOObjectRelease(service);
+		return -1;
+	}
+	kern_return_t kr = IORegistryEntrySetCFProperties(service, obj);
+	CFRelease(obj);
+	IOObjectRelease(service);
+	if (kr != kIOReturnSuccess) {
+		errno = kr;
+		return -1;
+	}
+	return 0;
 }
 
 static long check_input(long scalar_input, long scalar_inputCnt, long inband_input, long inband_inputCnt,
