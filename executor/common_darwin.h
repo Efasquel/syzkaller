@@ -19,6 +19,24 @@ static long __attribute__((unused)) syz_IOServiceOpen(volatile long name, volati
 	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
 							   IOServiceMatching(service_name));
 	if (!service) {
+		// A service that never called registerService() is not returned by
+		// matching, but it is in the registry and can be opened (IOAVBNub in
+		// a VM, whose network cards have locally administered MACs).
+		io_iterator_t it = 0;
+		if (IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane,
+					     kIORegistryIterateRecursively, &it) == KERN_SUCCESS) {
+			io_object_t o;
+			while ((o = IOIteratorNext(it))) {
+				if (IOObjectConformsTo(o, service_name)) {
+					service = o;
+					break;
+				}
+				IOObjectRelease(o);
+			}
+			IOObjectRelease(it);
+		}
+	}
+	if (!service) {
 		return -1;
 	}
 	kern_return_t kr = IOServiceOpen(service, mach_task_self(), typ, port_ptr);
