@@ -587,6 +587,8 @@ class HangTargetTest(JobFixture, unittest.TestCase):
         self.assertIsNone(triage.result_path(st))
 
     def test_a_verified_hang_culprit_finishes_like_a_crash_one(self):
+        # A method call to reduce, or MINIMIZE_CALLS finishes on the culprit as is.
+        Path(self.st["merged"]).write_text("syz_IOConnectCallMethod$x_0(r0, 0x0)\n")
         self.st.update(stage="MINIMIZE_CALLS", conn_culprit=str(self.st["merged"]))
         triage.save_job(self.st)
         st, _ = self.play(self.checkpoint(
