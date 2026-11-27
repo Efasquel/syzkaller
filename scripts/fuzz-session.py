@@ -116,6 +116,8 @@ INCIDENT_DIRS = {"crash": "crashes", "hang": "hangs", "startup": "startup-failur
                  "snapshot": "snapshots"}
 EVENT_KINDS = tuple(INCIDENT_DIRS)
 STOP_TIMEOUT = 30       # seconds to wait for a graceful (SIGINT) shutdown
+PORT_FREE_TIMEOUT = 120  # seconds to wait for a stopped manager's http port to bind
+EXIT_PORT_BUSY = 75     # start refused: http port still busy (EX_TEMPFAIL; retryable)
 # Seconds to wait for the manager to log its rpc port. Generous on purpose: the
 # manager compiles the whole enabled grammar before it starts serving, so this
 # scales with the config. A 12-syscall AppleJPEGDriver config gets there in
@@ -1701,6 +1703,30 @@ def port_in_use(http):
         return True
 
 
+def wait_port_free(http, timeout=PORT_FREE_TIMEOUT):
+    """port_in_use(), but wait out a port that is busy with no listener.
+
+    On macOS a bind fails with EADDRINUSE, even with SO_REUSEADDR, while
+    connections a stopped manager accepted are still closing (FIN_WAIT_2,
+    LAST_ACK, CLOSING: only TIME_WAIT is exempt), which can last about 60 s
+    after the manager exits. lsof then finds no LISTEN socket and port_in_use
+    returns True. Starting right after a stop hit exactly that and halted a
+    campaign. A real listener (a pid) is returned at once: waiting will not
+    free it."""
+    holder = port_in_use(http)
+    if holder is not True:
+        return holder
+    print("  http %s: bind refused but nothing listens (connections from the "
+          "previous manager still closing); waiting up to %ds" % (http, timeout))
+    deadline = time.time() + timeout
+    while holder is True and time.time() < deadline:
+        time.sleep(2)
+        holder = port_in_use(http)
+    if not holder:
+        print("  http %s is free" % http)
+    return holder
+
+
 def cmd_start(cfg_arg, executors=None, allow_concurrent=False, force=False):
     if not MANAGER_BIN.exists() or not os.access(MANAGER_BIN, os.X_OK):
         die("syz-manager not built at %s (run: make manager)" % MANAGER_BIN)
@@ -1730,12 +1756,13 @@ def cmd_start(cfg_arg, executors=None, allow_concurrent=False, force=False):
     # Last line of defence against a manager nothing tracks any more: it holds
     # the http port, so a new one would die at startup -- after its executor was
     # already launched against it. Refuse with the reason instead.
-    holder = port_in_use(http)
+    holder = wait_port_free(http)
     if holder:
-        die("http %s is already in use%s; another syz-manager is probably still "
-            "running. Find it with: lsof -nP -iTCP:%s -sTCP:LISTEN"
-            % (http, " (pid %s)" % holder if holder is not True else "",
-               http.rsplit(":", 1)[-1]))
+        print("error: http %s is already in use%s; another syz-manager is probably "
+              "still running. Find it with: lsof -nP -iTCP:%s -sTCP:LISTEN"
+              % (http, " (pid %s)" % holder if holder is not True else "",
+                 http.rsplit(":", 1)[-1]), file=sys.stderr)
+        sys.exit(EXIT_PORT_BUSY)
 
     prev = refresh_status(sid)
     if prev and prev.get("status") == "running":
@@ -1929,6 +1956,10 @@ def stop_one(sid):
     trees = reap_trash()
     if trees:
         print("  deleting %d retired scratch tree(s) in the background" % trees)
+    # Return only once the next manager can bind the port (see wait_port_free).
+    # Not fatal here: cmd_start checks again and refuses with the reason.
+    if wait_port_free(state.get("http", "")):
+        warn("http %s still busy after %ds" % (state.get("http"), PORT_FREE_TIMEOUT))
     print("  stopped '%s'" % sid)
 
 

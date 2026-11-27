@@ -56,6 +56,9 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 SESSION = SCRIPT_DIR / "fuzz-session.py"
+SESSION_EXIT_PORT_BUSY = 75     # fuzz-session start/resume: http port still busy
+PORT_BUSY_RETRIES = 3
+PORT_BUSY_RETRY_SECONDS = 60
 TRIAGE = SCRIPT_DIR / "triage.py"
 RESULTS = SCRIPT_DIR / "fuzz-results.py"
 BUG_REGISTRY = SCRIPT_DIR / "bug_registry.py"
@@ -2615,9 +2618,19 @@ def ensure_running(s, cfg, d=None):
         results_commit(s, d, "start" if first else "restart", cfg=cfg)
         s["results_started"] = True
         rc, _ = session(verb, target, "--force")
+        # The http port still busy is transient (sockets of the manager just
+        # stopped are still closing): fuzz-session already waited, so wait
+        # some more and retry instead of halting the campaign over it.
+        for attempt in range(1, PORT_BUSY_RETRIES + 1):
+            if rc != SESSION_EXIT_PORT_BUSY:
+                break
+            log("http port still busy; retry %d/%d in %ds"
+                % (attempt, PORT_BUSY_RETRIES, PORT_BUSY_RETRY_SECONDS))
+            time.sleep(PORT_BUSY_RETRY_SECONDS)
+            rc, _ = session(verb, target, "--force")
         if rc != 0:
             # fall back to a fresh start if resume failed (e.g. no record)
-            if verb == "resume":
+            if verb == "resume" and rc != SESSION_EXIT_PORT_BUSY:
                 rc, _ = session("start", cfg, "--force")
             if rc != 0:
                 raise RuntimeError("could not start session for %s" % cfg)

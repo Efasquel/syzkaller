@@ -114,6 +114,33 @@ class PortInUseTest(unittest.TestCase):
         self.assertIsNone(fs.port_in_use("bogus"))
 
 
+class WaitPortFreeTest(unittest.TestCase):
+    def _run(self, answers, timeout=10):
+        from unittest import mock
+        calls = iter(answers)
+        with mock.patch.object(fs, "port_in_use", side_effect=lambda h: next(calls)), \
+                mock.patch.object(fs.time, "sleep") as sleep, \
+                mock.patch("sys.stdout"):
+            return fs.wait_port_free("127.0.0.1:1", timeout=timeout), sleep.call_count
+
+    def test_a_listener_is_returned_without_waiting(self):
+        self.assertEqual(self._run([1234]), (1234, 0))
+
+    def test_free_port_returns_none_at_once(self):
+        self.assertEqual(self._run([None]), (None, 0))
+
+    def test_busy_without_listener_is_waited_out(self):
+        # bind refused, nothing listening (sockets still closing), then free
+        self.assertEqual(self._run([True, True, None]), (None, 2))
+
+    def test_still_busy_after_timeout_is_reported(self):
+        from unittest import mock
+        clock = iter(range(0, 1000, 5))
+        with mock.patch.object(fs.time, "time", side_effect=lambda: next(clock)):
+            holder, _ = self._run([True] * 100, timeout=10)
+        self.assertIs(holder, True)
+
+
 class RetireScratchTest(unittest.TestCase):
     """Scratch dirs live in sticky /tmp, so only their owner can rename them."""
 
