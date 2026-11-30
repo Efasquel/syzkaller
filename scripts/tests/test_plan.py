@@ -121,7 +121,7 @@ class NormalizeTest(TreeTest):
         self.assertEqual(out["defaults"], {"max_hours": 6, "max_plateau_hours": None,
                                            "reuse_known_culprits": False,
                                            "reuse_known_hangs": True})
-        self.assertEqual(out["limits"], {"max_crashes": 20, "min_free_gb": 20.0,
+        self.assertEqual(out["limits"], {"max_crashes": 100, "min_free_gb": 20.0,
                                          "crashloop_limit": 15})
         item = out["items"][0]
         self.assertEqual(item["max_hours"], 6)

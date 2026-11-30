@@ -157,7 +157,7 @@ So:
     {"config": "config/AppleFDEKeyStore_gramsel.cfg", "max_hours": 12},
     {"config": "config/AppleFDEKeyStore_gramsel.cfg", "max_hours": 12}
   ],
-  "limits": {"max_crashes": 20, "min_free_gb": 20, "crashloop_limit": 15}
+  "limits": {"max_crashes": 100, "min_free_gb": 20, "crashloop_limit": 15}
 }
 ```
 
