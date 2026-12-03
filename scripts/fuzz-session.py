@@ -173,6 +173,12 @@ def boot_epoch():
     return bootinfo.boot_epoch()
 
 
+def boot_uuid():
+    """kern.bootsessionuuid (bootinfo.boot_uuid): the boot identity that, unlike
+    boot_epoch(), survives a jump of the wall clock."""
+    return bootinfo.boot_uuid()
+
+
 # kern.boottime is not a constant: macOS derives it as wall-clock minus uptime,
 # so every NTP correction moves it. A record one second off the current value was
 # written on THIS boot -- treating it as a previous one made a live manager read
@@ -182,15 +188,26 @@ def boot_epoch():
 BOOT_EPOCH_SLACK = 60
 
 
-def same_boot(rec_boot, cur=None):
-    """Was `rec_boot` recorded on the current boot? Unknown counts as yes."""
+def same_boot(rec_boot, cur=None, rec_uuid=None):
+    """Was a record (`rec_boot` epoch, `rec_uuid` boot session id) written on the
+    current boot? Unknown counts as yes.
+
+    The boot session uuid decides whenever both sides have one. No slack can make
+    the epoch reliable: in a VM guest the uptime clock stops while the host
+    sleeps, so after a host sleep kern.boottime is off by the whole sleep (37.8 h
+    on vm2652-2, 01-03/12/2026) although the guest never rebooted. The epoch is
+    the fallback for records written before the uuid was recorded."""
+    if rec_uuid:
+        cur_uuid = boot_uuid()
+        if cur_uuid:
+            return rec_uuid == cur_uuid
     if rec_boot is None:
         return True
     cur = boot_epoch() if cur is None else cur
     return cur is None or abs(int(rec_boot) - cur) <= BOOT_EPOCH_SLACK
 
 
-def pid_alive(pid, rec_boot=None):
+def pid_alive(pid, rec_boot=None, rec_uuid=None):
     """Is `pid` live AND the same process we recorded?
 
     `rec_boot` is the boot epoch stored alongside the pid. If it disagrees with
@@ -201,7 +218,7 @@ def pid_alive(pid, rec_boot=None):
     """
     if not pid:
         return False
-    if not same_boot(rec_boot):
+    if not same_boot(rec_boot, rec_uuid=rec_uuid):
         return False
     try:
         os.kill(int(pid), 0)
@@ -232,20 +249,65 @@ def pid_start_epoch(pid):
         return None
 
 
-def state_pid_alive(state):
-    """pid_alive for a session record, with two identity guards.
+def proc_args(pid):
+    """The command line of `pid` as ps shows it, or "" if it is gone or unreadable."""
+    try:
+        return subprocess.run(["/bin/ps", "-o", "args=", "-p", str(int(pid))],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=5).stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
 
-    boot_epoch catches the common case (the box panicked, rebooted, and the pid
-    was handed to something else). Records written before that field existed fall
-    back to comparing the process's real start time against the session's --
-    which also catches pid reuse *within* one boot, e.g. a long-lived registry
-    entry whose manager died hours ago.
+
+def is_manager_for(args, cfg):
+    """Is `args` (a ps command line) a syz-manager running config `cfg`?"""
+    if not args or not cfg:
+        return False
+    toks = args.split()
+    if Path(toks[0]).name != "syz-manager" or "-config" not in toks:
+        return False
+    i = toks.index("-config") + 1
+    return i < len(toks) and toks[i] == str(cfg)
+
+
+def session_manager_pids(cfg):
+    """Pids of every syz-manager running config `cfg`, whatever the record says.
+
+    The command line is an identity no clock can corrupt: a pid handed to some
+    unrelated process does not run `syz-manager -config <this session's cfg>`."""
+    if not cfg:
+        return []
+    try:
+        out = subprocess.run(["/bin/ps", "-axo", "pid=,args="], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and is_manager_for(parts[1], cfg):
+            pids.append(int(parts[0]))
+    return pids
+
+
+def state_pid_alive(state):
+    """pid_alive for a session record, with identity guards.
+
+    The boot uuid (or, for older records, boot_epoch) catches the common case: the
+    box panicked, rebooted, and the pid was handed to something else. When the
+    boot check says "another boot" but the pid still runs this session's config,
+    the process IS this session's manager: the check was fooled by the clock (see
+    same_boot), and believing it left a live manager unstopped, holding the http
+    port. Records without any boot field fall back to comparing the process's
+    real start time against the session's -- which also catches pid reuse
+    *within* one boot, e.g. a long-lived registry entry whose manager died hours
+    ago.
     """
     state = state or {}
     pid = state.get("pid")
-    if not pid_alive(pid, state.get("boot_epoch")):
-        return False
-    if state.get("boot_epoch") is not None:
+    if not pid_alive(pid, state.get("boot_epoch"), state.get("boot_uuid")):
+        return bool(pid_alive(pid) and is_manager_for(proc_args(pid), state.get("config")))
+    if state.get("boot_epoch") is not None or state.get("boot_uuid"):
         return True
     started = state.get("started_at")
     proc_started = pid_start_epoch(pid)
@@ -820,6 +882,7 @@ def cmd_inspect(target):
         "last_activity_epoch": run_last_activity_epoch(latest_run_log(workdir),
                                                        cover_log_path(state)),
         "boot_epoch": boot_epoch(),
+        "boot_uuid": boot_uuid(),
         "exec_total": et if et != "" else None,
         # Sum of every run's final count: exec_total restarts at 0 with each
         # manager, so this is the config's effort across crash-restarts.
@@ -998,7 +1061,7 @@ def launch_executor(state, index, port):
         sys.stderr.write("".join(open(logf).readlines()[-10:]))
         die("failed to start executor %d" % index)
     state.setdefault("executors", []).append(
-        {"pid": proc.pid, "boot_epoch": boot_epoch(), "index": index,
+        {"pid": proc.pid, "boot_epoch": boot_epoch(), "boot_uuid": boot_uuid(), "index": index,
          "scratch": str(scratch), "log": logf})
     named = ""
     if binary != EXECUTOR_BIN:
@@ -1282,7 +1345,7 @@ def stop_executors(state):
     execs = state.get("executors", [])
     for e in execs:
         pid = e.get("pid")
-        if pid_alive(pid, e.get("boot_epoch")):
+        if pid_alive(pid, e.get("boot_epoch"), e.get("boot_uuid")):
             try:
                 os.killpg(os.getpgid(int(pid)), signal.SIGINT)
             except OSError:
@@ -1293,7 +1356,7 @@ def stop_executors(state):
     time.sleep(1)
     for e in execs:
         pid = e.get("pid")
-        if pid_alive(pid, e.get("boot_epoch")):
+        if pid_alive(pid, e.get("boot_epoch"), e.get("boot_uuid")):
             try:
                 os.kill(int(pid), signal.SIGKILL)
             except OSError:
@@ -1317,7 +1380,7 @@ def stop_executors(state):
 
 def live_executors(state):
     return [e for e in state.get("executors", [])
-            if pid_alive(e.get("pid"), e.get("boot_epoch"))]
+            if pid_alive(e.get("pid"), e.get("boot_epoch"), e.get("boot_uuid"))]
 
 
 # A scratch dir holds one `syzkaller.XXXXXX` subdir PER EXECUTED PROGRAM, so a
@@ -1727,6 +1790,26 @@ def wait_port_free(http, timeout=PORT_FREE_TIMEOUT):
     return holder
 
 
+def reclaim_own_port(sid, cfg, http, holder):
+    """Stop this session's own manager when it is what holds the http port.
+
+    `holder` is wait_port_free()'s answer. When it is a syz-manager running this
+    very config while the session record does not count it as running, it is a
+    manager the record lost track of (see same_boot): left alone it makes every
+    start fail on the port, which is how two campaigns halted on 01/12/2026. It is
+    safe to stop -- the run about to start replaces it. Anything else holding the
+    port is left alone. Returns the port's holder afterwards."""
+    if not holder or holder is True or not is_manager_for(proc_args(holder), cfg):
+        return holder
+    cur = refresh_status(sid)
+    if cur and cur.get("status") == "running":
+        return holder        # the session's live, tracked manager: start must refuse
+    warn("http %s is held by this session's own syz-manager pid %d, which its record "
+         "no longer tracks; stopping it" % (http, holder))
+    terminate([holder] + session_manager_pids(cfg), "leftover manager of '%s'" % sid)
+    return wait_port_free(http)
+
+
 def cmd_start(cfg_arg, executors=None, allow_concurrent=False, force=False):
     if not MANAGER_BIN.exists() or not os.access(MANAGER_BIN, os.X_OK):
         die("syz-manager not built at %s (run: make manager)" % MANAGER_BIN)
@@ -1756,7 +1839,7 @@ def cmd_start(cfg_arg, executors=None, allow_concurrent=False, force=False):
     # Last line of defence against a manager nothing tracks any more: it holds
     # the http port, so a new one would die at startup -- after its executor was
     # already launched against it. Refuse with the reason instead.
-    holder = wait_port_free(http)
+    holder = reclaim_own_port(sid, str(cfg), http, wait_port_free(http))
     if holder:
         print("error: http %s is already in use%s; another syz-manager is probably "
               "still running. Find it with: lsof -nP -iTCP:%s -sTCP:LISTEN"
@@ -1873,6 +1956,7 @@ def cmd_start(cfg_arg, executors=None, allow_concurrent=False, force=False):
     state = {
         "id": sid, "config": str(cfg), "workdir": workdir, "http": http,
         "status": "running", "pid": proc.pid, "boot_epoch": boot_epoch(),
+        "boot_uuid": boot_uuid(),
         "bench": bench, "stdout": logf,
         "started_at": now_iso(), "stopped_at": None, "run_count": run_count,
         "exec_count": exec_count, "executors": [],
@@ -1903,13 +1987,62 @@ def cmd_start(cfg_arg, executors=None, allow_concurrent=False, force=False):
                  % (sys.argv[0], sid))
 
 
+# How long a SIGKILLed manager gets to actually exit before it is reported as
+# surviving (same reasoning as ORPHAN_EXIT_WAIT).
+KILL_EXIT_WAIT = 15
+
+
+def _still_running(pids):
+    """The pids that still exist and are not zombies."""
+    return [p for p in pids if pid_alive(p) and not proc_state(p).startswith("Z")]
+
+
+def terminate(pids, what):
+    """SIGINT, then SIGTERM, then SIGKILL `pids`; return the ones still alive.
+
+    SIGINT first: syz-manager saves its state and exits cleanly on it. A pid that
+    survives SIGKILL is reported, not hidden: it keeps the http port (and, for an
+    executor, the coverage device) until it exits or the machine reboots."""
+    pids = sorted(set(int(p) for p in pids))
+    print("stopping %s (pid %s, graceful SIGINT, up to %ds)..."
+          % (what, ", ".join(str(p) for p in pids), STOP_TIMEOUT))
+    for sig, wait in ((signal.SIGINT, STOP_TIMEOUT), (signal.SIGTERM, 2),
+                      (signal.SIGKILL, KILL_EXIT_WAIT)):
+        left = _still_running(pids)
+        if not left:
+            return []
+        if sig != signal.SIGINT:
+            warn("still alive; sending %s" % sig.name)
+        for p in left:
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+        for _ in range(wait):
+            if not _still_running(left):
+                break
+            time.sleep(1)
+    left = _still_running(pids)
+    for p in left:
+        warn("pid %d survived SIGKILL (STAT %s)%s: it holds its resources until it "
+             "exits or the machine REBOOTS" % (p, proc_state(p) or "?",
+                                               ", wedged in the kernel" if unkillable(p) else ""))
+    return left
+
+
 def stop_one(sid):
     state = load_state(sid)
     if not state:
         die("no such session: %s" % sid)
-    pid = state.get("pid")
-    boot = state.get("boot_epoch")   # a pid from a previous boot is not ours to kill
-    if not pid_alive(pid, boot):
+    # Every manager of this session: the recorded pid if it is still ours, plus
+    # any syz-manager running this session's config. The record alone was not
+    # enough: after a host sleep the boot check disowned a live manager, stop said
+    # "not running" and left it holding the http port, and every resume failed on
+    # that port until the campaign halted (vm2652-1/-2, 01/12/2026).
+    pids = set(session_manager_pids(state.get("config")))
+    if state_pid_alive(state):
+        pids.add(int(state["pid"]))
+    if not pids:
         print("'%s' is not running" % sid)
         stop_executors(state)  # reap any orphaned executors + scratch dirs
         if state.get("status") == "running":
@@ -1921,28 +2054,7 @@ def stop_one(sid):
     # Stop executors first so they detach cleanly before the manager goes away.
     stop_executors(state)
     save_state(state)
-    print("stopping '%s' (pid %s, graceful SIGINT, up to %ds)..." % (sid, pid, STOP_TIMEOUT))
-    try:
-        os.kill(int(pid), signal.SIGINT)
-    except OSError:
-        pass
-    waited = 0
-    while pid_alive(pid, boot) and waited < STOP_TIMEOUT:
-        time.sleep(1)
-        waited += 1
-    if pid_alive(pid, boot):
-        warn("still alive after %ds; sending SIGTERM" % STOP_TIMEOUT)
-        try:
-            os.kill(int(pid), signal.SIGTERM)
-        except OSError:
-            pass
-        time.sleep(2)
-    if pid_alive(pid, boot):
-        warn("still alive; sending SIGKILL")
-        try:
-            os.kill(int(pid), signal.SIGKILL)
-        except OSError:
-            pass
+    survivors = terminate(pids, "'%s'" % sid)
     # Record the stop BEFORE any cleanup: the scratch trees are millions of
     # entries, and a state file that still says "running" while a delete grinds
     # away is exactly what makes a stop look hung.
@@ -1958,6 +2070,10 @@ def stop_one(sid):
         print("  deleting %d retired scratch tree(s) in the background" % trees)
     # Return only once the next manager can bind the port (see wait_port_free).
     # Not fatal here: cmd_start checks again and refuses with the reason.
+    if survivors:
+        warn("'%s' is NOT fully stopped: syz-manager pid %s still alive"
+             % (sid, ", ".join(str(p) for p in survivors)))
+        return
     if wait_port_free(state.get("http", "")):
         warn("http %s still busy after %ds" % (state.get("http"), PORT_FREE_TIMEOUT))
     print("  stopped '%s'" % sid)

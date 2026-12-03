@@ -78,6 +78,168 @@ class PidAliveTest(unittest.TestCase):
                                           rec_boot=1791805750 - fs.BOOT_EPOCH_SLACK))
 
 
+class BootUuidTest(unittest.TestCase):
+    """kern.boottime is wall clock minus uptime, and in a VM guest the uptime clock
+    stops while the HOST sleeps: on vm2652-2 it moved from 1796120363 (01/12 11:19,
+    the real boot) to 1796256568 after 37.8 h of host sleep, with no reboot. The
+    boot session uuid does not move, so it decides whenever both sides have one."""
+
+    REAL_BOOT, AFTER_SLEEP = 1796120363, 1796256568
+
+    def _clock(self, epoch, uuid):
+        return mock.patch.multiple(fs, boot_epoch=lambda: epoch, boot_uuid=lambda: uuid)
+
+    def test_same_uuid_is_the_same_boot_whatever_the_epoch_says(self):
+        with self._clock(self.AFTER_SLEEP, "U1"):
+            self.assertTrue(fs.pid_alive(os.getpid(), rec_boot=self.REAL_BOOT, rec_uuid="U1"))
+
+    def test_another_uuid_is_another_boot_even_with_a_matching_epoch(self):
+        with self._clock(1000, "U2"):
+            self.assertFalse(fs.pid_alive(os.getpid(), rec_boot=1000, rec_uuid="U1"))
+
+    def test_a_record_without_uuid_falls_back_to_the_epoch(self):
+        with self._clock(self.AFTER_SLEEP, "U1"):
+            self.assertFalse(fs.pid_alive(os.getpid(), rec_boot=self.REAL_BOOT))
+            self.assertTrue(fs.pid_alive(os.getpid(), rec_boot=self.AFTER_SLEEP))
+
+    def test_an_unknown_current_uuid_falls_back_to_the_epoch(self):
+        with self._clock(1000, None):
+            self.assertTrue(fs.pid_alive(os.getpid(), rec_boot=1000, rec_uuid="U1"))
+            self.assertFalse(fs.pid_alive(os.getpid(), rec_boot=5000, rec_uuid="U1"))
+
+
+CFG = "/Users/Shared/fuzz-run/campaigns/c/x/x-1/c.x-1.cfg"
+MANAGER = "/Users/Shared/fuzz-run/bin/syz-manager -config %s -bench /w/bench.json" % CFG
+
+
+class IsManagerForTest(unittest.TestCase):
+    def test_a_manager_of_this_config(self):
+        self.assertTrue(fs.is_manager_for(MANAGER, CFG))
+
+    def test_not_a_manager_of_this_config(self):
+        self.assertFalse(fs.is_manager_for(MANAGER, CFG + ".other"))
+        self.assertFalse(fs.is_manager_for(MANAGER.replace("syz-manager", "syz-executor"), CFG))
+        self.assertFalse(fs.is_manager_for("/bin/syz-manager -config", CFG))
+        self.assertFalse(fs.is_manager_for("", CFG))
+        self.assertFalse(fs.is_manager_for(MANAGER, None))
+
+    def test_session_manager_pids_reads_ps(self):
+        ps = ("  1 /sbin/launchd\n 688 %s\n 700 /bin/syz-manager -config /other.cfg\n"
+              " 701 vim %s\n" % (MANAGER, CFG))
+        run = mock.Mock(return_value=mock.Mock(stdout=ps))
+        with mock.patch.object(fs.subprocess, "run", run):
+            self.assertEqual(fs.session_manager_pids(CFG), [688])
+
+
+class StatePidAliveIdentityTest(unittest.TestCase):
+    """A live pid running this session's config is this session's manager, even
+    when the boot check (fooled by the clock) says the record is from another boot."""
+
+    def _check(self, args):
+        state = {"pid": os.getpid(), "boot_epoch": 1000, "config": CFG}
+        with mock.patch.multiple(fs, boot_epoch=lambda: 999999, boot_uuid=lambda: None,
+                                 proc_args=lambda pid: args):
+            return fs.state_pid_alive(state)
+
+    def test_disowned_by_the_clock_but_runs_our_config(self):
+        self.assertTrue(self._check(MANAGER))
+
+    def test_disowned_and_running_something_else(self):
+        self.assertFalse(self._check("/usr/bin/vim notes.txt"))
+
+
+class TerminateTest(unittest.TestCase):
+    def _run(self, dies_on):
+        alive, sent = {4242}, []
+
+        def kill(pid, sig):
+            sent.append(sig)
+            if sig in dies_on:
+                alive.discard(pid)
+        with mock.patch.object(fs.os, "kill", kill), \
+                mock.patch.object(fs, "_still_running", lambda pids: [p for p in pids if p in alive]), \
+                mock.patch.multiple(fs, proc_state=lambda p: "S", unkillable=lambda p: False), \
+                mock.patch.object(fs.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return fs.terminate([4242], "'s'"), sent
+
+    def test_graceful_exit_needs_only_sigint(self):
+        self.assertEqual(self._run({fs.signal.SIGINT}), ([], [fs.signal.SIGINT]))
+
+    def test_escalates_and_reports_a_survivor(self):
+        left, sent = self._run(set())
+        self.assertEqual(left, [4242])
+        self.assertEqual(sent, [fs.signal.SIGINT, fs.signal.SIGTERM, fs.signal.SIGKILL])
+
+
+class StopOneTest(unittest.TestCase):
+    """01/12/2026: after a host sleep the record disowned its live manager, stop
+    printed "not running", and every resume then failed on the http port."""
+
+    def _stop(self, manager_pids, record_alive, survivors=()):
+        state = {"id": "s", "pid": 688, "config": CFG, "http": "127.0.0.1:56758",
+                 "status": "running"}
+        term = mock.Mock(return_value=list(survivors))
+        out = io.StringIO()
+        with mock.patch.multiple(fs, load_state=lambda sid: state, save_state=mock.Mock(),
+                                 session_manager_pids=lambda cfg: list(manager_pids),
+                                 state_pid_alive=lambda st: record_alive,
+                                 stop_executors=mock.Mock(), clean_scratch=lambda sid: 0,
+                                 reap_trash=lambda: 0, wait_port_free=lambda http: None,
+                                 terminate=term), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            fs.stop_one("s")
+        return state, term, out.getvalue()
+
+    def test_a_manager_the_record_disowned_is_still_stopped(self):
+        state, term, out = self._stop([688], record_alive=False)
+        term.assert_called_once()
+        self.assertEqual(term.call_args[0][0], {688})
+        self.assertEqual(state["status"], "stopped")
+        self.assertNotIn("is not running", out)
+
+    def test_nothing_running_is_reported_as_such(self):
+        state, term, out = self._stop([], record_alive=False)
+        term.assert_not_called()
+        self.assertIn("is not running", out)
+        self.assertEqual(state["status"], "crashed")
+
+    def test_a_survivor_is_not_reported_as_stopped(self):
+        _, _, out = self._stop([688], record_alive=True, survivors=[688])
+        self.assertIn("NOT fully stopped", out)
+        self.assertNotIn("stopped 's'", out)
+
+
+class ReclaimOwnPortTest(unittest.TestCase):
+    def _reclaim(self, holder, args, running=False):
+        term = mock.Mock(return_value=[])
+        with mock.patch.multiple(fs, proc_args=lambda pid: args, terminate=term,
+                                 refresh_status=lambda sid: {"status": "running" if running else "crashed"},
+                                 session_manager_pids=lambda cfg: [], wait_port_free=lambda http: None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return fs.reclaim_own_port("s", CFG, "127.0.0.1:56758", holder), term
+
+    def test_free_or_anonymous_port_is_left_alone(self):
+        self.assertEqual(self._reclaim(None, MANAGER)[0], None)
+        self.assertIs(self._reclaim(True, MANAGER)[0], True)
+
+    def test_another_sessions_manager_is_left_alone(self):
+        holder, term = self._reclaim(700, "/bin/syz-manager -config /other.cfg")
+        self.assertEqual(holder, 700)
+        term.assert_not_called()
+
+    def test_our_tracked_live_manager_is_left_alone(self):
+        holder, term = self._reclaim(688, MANAGER, running=True)
+        self.assertEqual(holder, 688)
+        term.assert_not_called()
+
+    def test_our_lost_manager_is_stopped_and_the_port_freed(self):
+        holder, term = self._reclaim(688, MANAGER)
+        self.assertIsNone(holder)
+        term.assert_called_once()
+        self.assertEqual(term.call_args[0][0], [688])
+
+
 class LatestRunLogTest(unittest.TestCase):
     def test_latest_started_run_wins_over_latest_written(self):
         """A manager that outlived its record keeps appending to its own log;

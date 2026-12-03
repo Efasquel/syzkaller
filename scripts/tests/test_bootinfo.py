@@ -29,6 +29,20 @@ IOREG = """+-o AppleDialogSPMIPMU  <class AppleDialogSPMIPMU, id 0x100000434>
 """
 
 
+class BootUuidTest(unittest.TestCase):
+    def setUp(self):
+        bootinfo._BOOT_UUID = None          # the value is cached per process
+        self.addCleanup(setattr, bootinfo, "_BOOT_UUID", None)
+
+    def test_reads_the_boot_session_uuid(self):
+        with _run("959709F6-C8CA-49B2-8CE5-DD2B3EFE962C\n"):
+            self.assertEqual(bootinfo.boot_uuid(), "959709F6-C8CA-49B2-8CE5-DD2B3EFE962C")
+
+    def test_a_system_without_it_reads_as_unknown(self):
+        with _run(""):
+            self.assertIsNone(bootinfo.boot_uuid())
+
+
 class PmuCountersTest(unittest.TestCase):
     def test_the_largest_value_of_each_counter_is_reported(self):
         with _run(IOREG):

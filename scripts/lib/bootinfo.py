@@ -34,6 +34,31 @@ def boot_epoch():
     return _BOOT_EPOCH or None
 
 
+_BOOT_UUID = None
+
+
+def boot_uuid():
+    """kern.bootsessionuuid: a fixed id of the current boot, or None. Cached.
+
+    Unlike kern.boottime it does not move when the wall clock does. In a VM guest
+    the uptime clock stops while the HOST sleeps and the wall clock catches up on
+    wake, so kern.boottime jumps forward by the whole sleep -- 37.8 h on vm2652-2
+    (01-03/12/2026). Every pid recorded on that boot then read as a previous
+    boot's: a live syz-manager was reported dead, `stop` left it running, and it
+    held the http port until the campaign halted.
+    """
+    global _BOOT_UUID
+    if _BOOT_UUID is None:
+        try:
+            out = subprocess.run(["sysctl", "-n", "kern.bootsessionuuid"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True, timeout=5).stdout.strip()
+            _BOOT_UUID = out or False
+        except (OSError, subprocess.SubprocessError):
+            _BOOT_UUID = False
+    return _BOOT_UUID or None
+
+
 # --- boot-failure state (Panic Medic) --------------------------------------------
 # The PMU keeps boot-error counters across resets. iBoot reads them: enough failed
 # boots in a row and the Mac comes up in recoveryOS with third-party kernel
