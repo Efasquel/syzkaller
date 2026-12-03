@@ -1,0 +1,11 @@
+# Entitlement table pseudo-syscalls (Pishi hook contract).
+# diskext: c2c863f
+
+syz_entitle_bool(name ptr[in, string], val bool8)
+syz_entitle_str(name ptr[in, string], val ptr[in, string])
+syz_entitle_num(name ptr[in, string], val int64)
+syz_entitle_dict(name ptr[in, string])
+syz_entitle_key_bool(name ptr[in, string], path ptr[in, string], val bool8)
+syz_entitle_key_str(name ptr[in, string], path ptr[in, string], val ptr[in, string])
+syz_entitle_key_num(name ptr[in, string], path ptr[in, string], val int64)
+syz_entitle_key_dict(name ptr[in, string], path ptr[in, string])

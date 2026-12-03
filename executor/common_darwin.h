@@ -232,3 +232,188 @@ static long __attribute__((unused)) syz_IOConnectTrap6(volatile long port, volat
 {
 	SYZ_IOCONNECT_TRAP(IOConnectTrap6((io_connect_t)port, (uint32)index, (uintptr_t)p1, (uintptr_t)p2, (uintptr_t)p3, (uintptr_t)p4, (uintptr_t)p5, (uintptr_t)p6))
 }
+
+// Entitlement table of the Pishi helper kext (pishi_entitle.h in the Pishi tree).
+//
+// Each syz_entitle_* call is one PISHI_IOCTL_ENT_SET: it sets the value the
+// hooked entitlement / privilege checks see for one name, for this process
+// only. The first call of a process opens the window (PISHI_IOCTL_ENT_BEGIN,
+// which also empties the table); it stays open until the process exits. A
+// name with no call keeps its real answer. The device may be absent or too
+// old (no Pishi, or a Pishi without the table): the calls then fail and the
+// program runs with its real entitlements.
+#include <fcntl.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#define SYZ_ENT_BOOL 1
+#define SYZ_ENT_STRING 2
+#define SYZ_ENT_NUMBER 3
+#define SYZ_ENT_DICT 4
+
+// Limits of the kernel side; longer inputs are cut here and rejected there.
+#define SYZ_ENT_MAX_NAME 127
+#define SYZ_ENT_MAX_PATH 255
+#define SYZ_ENT_MAX_STRING 1024
+
+struct syz_ent_set {
+	uint32 type;
+	uint32 name_len;
+	uint32 path_len;
+	uint32 data_len;
+	// name, then path, then data
+};
+
+struct syz_ent_desc {
+	uint64 ptr;
+	uint64 len;
+};
+
+#define SYZ_ENT_IOCTL_BEGIN _IO('K', 70)
+#define SYZ_ENT_IOCTL_SET _IOW('K', 71, struct syz_ent_desc)
+
+// The executor replaces this with the configured coverage device.
+static const char* syz_entitle_device = "/dev/pishi";
+static int syz_entitle_fd = -1;
+static int syz_entitle_pid; // the process that owns the window
+static char syz_entitle_lock;
+
+// Returns the device descriptor with this process's window open, or -1.
+static int syz_entitle_window(void)
+{
+	while (__atomic_test_and_set(&syz_entitle_lock, __ATOMIC_ACQUIRE))
+		usleep(10);
+	int fd = syz_entitle_fd;
+	if (fd == -1) {
+		int low = open(syz_entitle_device, O_RDWR);
+		if (low != -1) {
+			// Out of the range the program's own descriptors use, so that a
+			// fuzzed close() or dup2() is unlikely to hit it.
+			fd = fcntl(low, F_DUPFD_CLOEXEC, 100);
+			close(low);
+			syz_entitle_fd = fd;
+		}
+	}
+	if (fd != -1 && syz_entitle_pid != getpid()) {
+		if (ioctl(fd, SYZ_ENT_IOCTL_BEGIN) == 0)
+			syz_entitle_pid = getpid();
+		else
+			fd = -1;
+	}
+	__atomic_clear(&syz_entitle_lock, __ATOMIC_RELEASE);
+	return fd;
+}
+
+static long syz_entitle_set(uint32 type, const char* name, const char* path, const void* data, size_t data_len)
+{
+	char buf[sizeof(struct syz_ent_set) + SYZ_ENT_MAX_NAME + 1 + SYZ_ENT_MAX_PATH + 1 + SYZ_ENT_MAX_STRING + 1];
+	struct syz_ent_set h;
+	if (name == NULL || (data == NULL && data_len != 0)) {
+		errno = EINVAL;
+		return -1;
+	}
+	h.type = type;
+	h.name_len = strnlen(name, SYZ_ENT_MAX_NAME + 1);
+	h.path_len = path ? strnlen(path, SYZ_ENT_MAX_PATH + 1) : 0;
+	h.data_len = data_len;
+	char* p = buf;
+	memcpy(p, &h, sizeof(h));
+	p += sizeof(h);
+	memcpy(p, name, h.name_len);
+	p += h.name_len;
+	if (h.path_len)
+		memcpy(p, path, h.path_len);
+	p += h.path_len;
+	if (data_len)
+		memcpy(p, data, data_len);
+	p += data_len;
+
+	int fd = syz_entitle_window();
+	if (fd == -1) {
+		errno = ENODEV;
+		return -1;
+	}
+	struct syz_ent_desc desc;
+	desc.ptr = (uint64)(uintptr_t)buf;
+	desc.len = p - buf;
+	return ioctl(fd, SYZ_ENT_IOCTL_SET, &desc);
+}
+
+static long syz_entitle_set_bool(const char* name, const char* path, long val)
+{
+	uint8 v = val != 0;
+	return syz_entitle_set(SYZ_ENT_BOOL, name, path, &v, 1);
+}
+
+static long syz_entitle_set_str(const char* name, const char* path, const char* val)
+{
+	if (val == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	return syz_entitle_set(SYZ_ENT_STRING, name, path, val, strnlen(val, SYZ_ENT_MAX_STRING + 1));
+}
+
+static long syz_entitle_set_num(const char* name, const char* path, long val)
+{
+	int64_t v = val; // the kernel side reads 8 bytes, little-endian
+	return syz_entitle_set(SYZ_ENT_NUMBER, name, path, &v, sizeof(v));
+}
+
+// A missing or empty path would set the name's own value: a key call needs a path.
+static const char* syz_entitle_key_path(volatile long path)
+{
+	const char* p = (const char*)path;
+	return (p == NULL || p[0] == 0) ? NULL : p;
+}
+
+#define SYZ_ENTITLE_KEY(path, call)                            \
+	{                                                      \
+		const char* key_path = syz_entitle_key_path(path); \
+		if (key_path == NULL) {                            \
+			errno = EINVAL;                                \
+			return -1;                                     \
+		}                                                  \
+		return call;                                       \
+	}
+
+static long __attribute__((unused)) syz_entitle_bool(volatile long name, volatile long val)
+{
+	return syz_entitle_set_bool((const char*)name, NULL, val);
+}
+
+static long __attribute__((unused)) syz_entitle_str(volatile long name, volatile long val)
+{
+	return syz_entitle_set_str((const char*)name, NULL, (const char*)val);
+}
+
+static long __attribute__((unused)) syz_entitle_num(volatile long name, volatile long val)
+{
+	return syz_entitle_set_num((const char*)name, NULL, val);
+}
+
+static long __attribute__((unused)) syz_entitle_dict(volatile long name)
+{
+	return syz_entitle_set(SYZ_ENT_DICT, (const char*)name, NULL, NULL, 0);
+}
+
+static long __attribute__((unused)) syz_entitle_key_bool(volatile long name, volatile long path, volatile long val)
+{
+	SYZ_ENTITLE_KEY(path, syz_entitle_set_bool((const char*)name, key_path, val))
+}
+
+static long __attribute__((unused)) syz_entitle_key_str(volatile long name, volatile long path, volatile long val)
+{
+	SYZ_ENTITLE_KEY(path, syz_entitle_set_str((const char*)name, key_path, (const char*)val))
+}
+
+static long __attribute__((unused)) syz_entitle_key_num(volatile long name, volatile long path, volatile long val)
+{
+	SYZ_ENTITLE_KEY(path, syz_entitle_set_num((const char*)name, key_path, val))
+}
+
+static long __attribute__((unused)) syz_entitle_key_dict(volatile long name, volatile long path)
+{
+	SYZ_ENTITLE_KEY(path, syz_entitle_set(SYZ_ENT_DICT, (const char*)name, key_path, NULL, 0))
+}

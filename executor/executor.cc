@@ -862,6 +862,9 @@ void parse_handshake(const handshake_req& req)
 #if GOOS_darwin
 	kext_id_g = req.kext_id;
 	strncpy(kcov_device_g, req.kcov_device, sizeof(kcov_device_g) - 1);
+	// The entitlement table lives in the same helper kext as coverage.
+	if (kcov_device_g[0] != '\0')
+		syz_entitle_device = kcov_device_g;
 #endif
 }
 
