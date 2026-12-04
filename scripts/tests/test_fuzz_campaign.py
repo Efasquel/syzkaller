@@ -2911,6 +2911,265 @@ class DeviceHeldTest(unittest.TestCase):
         self.assertEqual(fc.box_next_move("halted", s["halt_reason"])[0], "stop")
 
 
+class PortBusyTest(unittest.TestCase):
+    """The manager's http port can stay busy after a stop for longer than the
+    retries wait. On 03/12/2026 the bind was refused, with nothing listening,
+    for over 11 minutes after a hang (macOS keeps a connection whose peer went
+    away up to keepcnt 8 x keepintvl 75 s); the campaign halted and the box sat
+    idle for 18 h. The driver now waits longer, then reboots -- but only for a
+    port nothing listens on, or one our own manager holds."""
+
+    HTTP = "127.0.0.1:56758"
+
+    class _Rebooted(Exception):
+        pass
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    # --- ensure_running ----------------------------------------------------------
+    def _ensure(self, s, cfg, rcs, info=None):
+        """ensure_running on a stopped session whose fuzz-session calls return
+        `rcs` in turn (the last repeats). Returns (calls, sleeps, raised)."""
+        info = info or {"found": True, "status": "stopped", "http": "127.0.0.1:1"}
+        seq, calls, sleeps = list(rcs), [], []
+
+        def session(*args, **kw):
+            calls.append(args[0])
+            return (seq.pop(0) if len(seq) > 1 else seq[0]), ""
+
+        with mock.patch.object(fc, "inspect", lambda sid: info), \
+             mock.patch.object(fc, "apply_known_hangs", lambda *a: []), \
+             mock.patch.object(fc, "apply_disabled", lambda *a: None), \
+             mock.patch.object(fc, "load_qstate", lambda c: {}), \
+             mock.patch.object(fc, "results_commit", lambda *a, **k: None), \
+             mock.patch.object(fc, "save_state", lambda st: None), \
+             mock.patch.object(fc, "log", lambda m: None), \
+             mock.patch.object(fc.time, "sleep", sleeps.append), \
+             mock.patch.object(fc, "session", session):
+            try:
+                fc.ensure_running(s, str(cfg), dict(fc.DEFAULTS))
+            except RuntimeError as e:
+                return calls, sleeps, e
+        return calls, sleeps, None
+
+    def test_a_port_busy_through_every_retry_raises_port_busy(self):
+        cfg = self.dir / "x.cfg"
+        cfg.write_text('# a comment, as cfgutil allows\n{"http": "%s", "workdir": "w"}\n' % self.HTTP)
+        calls, sleeps, e = self._ensure(fc.init_state("camp"), cfg, [fc.SESSION_EXIT_PORT_BUSY])
+        self.assertIsInstance(e, fc.PortBusy)
+        self.assertIsInstance(e, RuntimeError)                  # a caller that does not look still halts
+        self.assertTrue(str(e).startswith("could not start session for %s" % cfg), str(e))
+        self.assertEqual((e.cfg, e.http), (str(cfg), self.HTTP))   # the config's, not the record's
+        # one try and every retry, all resumes: a busy port is no reason for a fresh start
+        self.assertEqual(calls, ["resume"] * (1 + fc.PORT_BUSY_RETRIES))
+        self.assertEqual(sleeps, [fc.PORT_BUSY_RETRY_SECONDS] * fc.PORT_BUSY_RETRIES)
+        self.assertEqual(fc.halt_kind(str(e)), "port")
+
+    def test_the_wait_outlasts_an_orphaned_connection(self):
+        """fuzz-session waits up to 120 s itself on each try; together with the
+        retries that must comfortably exceed macOS's 600 s keepalive."""
+        window = 120 * (1 + fc.PORT_BUSY_RETRIES) + fc.PORT_BUSY_RETRY_SECONDS * fc.PORT_BUSY_RETRIES
+        self.assertGreaterEqual(window, 15 * 60)
+
+    def test_an_unreadable_config_takes_the_http_of_the_record(self):
+        _, _, e = self._ensure(fc.init_state("camp"), self.dir / "gone.cfg",
+                               [fc.SESSION_EXIT_PORT_BUSY],
+                               info={"found": True, "status": "stopped", "http": self.HTTP})
+        self.assertEqual(e.http, self.HTTP)
+
+    def test_another_failure_is_still_a_plain_runtime_error(self):
+        calls, _, e = self._ensure(fc.init_state("camp"), self.dir / "x.cfg", [1])
+        self.assertNotIsInstance(e, fc.PortBusy)
+        self.assertEqual(str(e), "could not start session for %s" % (self.dir / "x.cfg"))
+        self.assertEqual(calls, ["resume", "start"])
+
+    def test_a_started_session_ends_the_reboot_streak(self):
+        s = fc.init_state("camp")
+        s["port_reboots_streak"] = 1
+        calls, _, e = self._ensure(s, self.dir / "x.cfg", [fc.SESSION_EXIT_PORT_BUSY, 0])
+        self.assertIsNone(e)
+        self.assertEqual(calls, ["resume", "resume"])
+        self.assertEqual(s["port_reboots_streak"], 0)
+
+    def test_a_resume_by_the_operator_ends_the_reboot_streak(self):
+        s = fc.init_state("camp")
+        s.update(status="halted", port_reboots_streak=2)
+        with mock.patch.object(fc, "load_state", lambda n: s), \
+             mock.patch.object(fc, "save_state", lambda st: None), \
+             mock.patch.object(fc, "log", lambda m: None):
+            fc._set_status("camp", "running")
+        self.assertEqual(s["port_reboots_streak"], 0)
+
+    # --- who holds the port --------------------------------------------------------
+    def _holder(self, pids, args=None, refuses=True, cfg="/w/a.cfg"):
+        with mock.patch.object(fc, "_listen_pids", lambda port: pids), \
+             mock.patch.object(fc, "_proc_args", lambda pid: (args or {}).get(pid, "")), \
+             mock.patch.object(fc, "_port_refuses", lambda host, port: refuses):
+            return fc.port_holder(self.HTTP, cfg)
+
+    def test_a_port_nothing_listens_on_may_be_freed_by_a_reboot(self):
+        ok, why = self._holder([])
+        self.assertTrue(ok)
+        self.assertIn("nothing listens", why)
+
+    def test_a_listener_lsof_cannot_see_is_not_ours(self):
+        """lsof shows only this user's processes: one that accepts a connect
+        is someone else's listener, not a closing connection."""
+        ok, why = self._holder([], refuses=False)
+        self.assertFalse(ok)
+
+    def test_our_own_manager_may_be_rebooted_away(self):
+        cfg = self.dir / "a.cfg"
+        cfg.write_text("{}")
+        ok, why = self._holder([4242], {4242: "/r/bin/darwin_arm64/syz-manager -config %s/./a.cfg -bench b"
+                                        % self.dir}, cfg=str(cfg))
+        self.assertTrue(ok, why)
+        self.assertIn("4242", why)
+
+    def test_any_other_listener_is_left_alone(self):
+        for args in ("/usr/bin/python3 -m http.server 56758",
+                     "/r/bin/darwin_arm64/syz-manager -config /w/other.cfg",
+                     ""):
+            ok, why = self._holder([4242], {4242: args})
+            self.assertFalse(ok, args)
+            self.assertIn("pid 4242", why)
+            self.assertIn(args or "(gone?)", why)
+        # one foreign listener among our managers is enough
+        ok, _ = self._holder([1, 2], {1: "syz-manager -config /w/a.cfg", 2: "nc -l 56758"})
+        self.assertFalse(ok)
+
+    def test_a_holder_that_cannot_be_told_is_never_a_reason_to_reboot(self):
+        self.assertFalse(self._holder(None)[0])                   # lsof failed
+        self.assertFalse(fc.port_holder("", "/w/a.cfg")[0])       # no port in the config
+
+    def test_the_evidence_is_what_lsof_and_netstat_print(self):
+        ran = []
+
+        def run(cmd, stdout=None, **kw):
+            ran.append(cmd[0])
+            stdout.write("output of %s\n" % cmd[0])
+            return mock.Mock(returncode=0)
+        out = self.dir / "hangs" / "t"
+        with mock.patch.object(fc.subprocess, "run", run), \
+             mock.patch.object(fc, "log", lambda m: None):
+            fc.save_port_evidence(self.HTTP, out)
+        self.assertEqual(ran, ["/usr/sbin/lsof", "/usr/sbin/netstat"])
+        self.assertIn("-iTCP:56758", (out / "lsof.txt").read_text())
+        self.assertIn("output of /usr/sbin/netstat", (out / "netstat.txt").read_text())
+
+    # --- cmd_run -------------------------------------------------------------------
+    def _run(self, reboot, holder=(True, "nothing listens on port 56758"), setup=None, **limits):
+        """cmd_run on a one-item campaign whose manager cannot start because the
+        port stays busy; `reboot` stands in for request_reboot and `holder` for
+        port_holder. Returns (state, calls in order)."""
+        s = fc.init_state("camp")
+        if setup:
+            setup(s)
+        d = dict(fc.DEFAULTS, name="camp", items=[{"config": "/a.cfg", "max_hours": 1}], **limits)
+        calls = []
+
+        def started(*a, **k):
+            calls.append("ensure_running")
+            raise fc.PortBusy("/a.cfg", self.HTTP)
+
+        def do_reboot():
+            calls.append("reboot")
+            return reboot()
+
+        with mock.patch.object(fc, "STATE_DIR", self.dir), \
+             mock.patch.object(fc, "RUN_DIR", self.dir), \
+             mock.patch.object(fc, "load_def", lambda n: d), \
+             mock.patch.object(fc, "load_state", lambda n: s), \
+             mock.patch.object(fc, "save_state", lambda st: None), \
+             mock.patch.object(fc, "brake_held", lambda n: None), \
+             mock.patch.object(fc, "breaker", lambda *a: None), \
+             mock.patch.object(fc, "reconcile_boot", lambda *a: None), \
+             mock.patch.object(fc, "reconcile_gap", lambda *a, **k: None), \
+             mock.patch.object(fc, "results_commit", lambda *a, **k: None), \
+             mock.patch.object(fc, "log", lambda m: None), \
+             mock.patch.object(fc, "take_requests", lambda st: []), \
+             mock.patch.object(fc, "ensure_running", started), \
+             mock.patch.object(fc, "port_holder",
+                               lambda http, cfg: calls.append("port_holder %s %s" % (http, cfg))
+                               or holder), \
+             mock.patch.object(fc, "save_port_evidence",
+                               lambda http, out: calls.append(("evidence", http, out))), \
+             mock.patch.object(fc, "request_reboot", do_reboot):
+            try:
+                fc.cmd_run("camp")
+            except self._Rebooted:
+                calls.append("box went down")
+        return s, calls
+
+    def _reboots(self):
+        raise self._Rebooted()
+
+    def test_a_port_nothing_listens_on_reboots_the_box(self):
+        def setup(s):
+            s["run_prep_started"] = time.time() - 1200       # the retries' 20 minutes
+        s, calls = self._run(self._reboots, setup=setup)
+        self.assertEqual(calls[:2], ["ensure_running", "port_holder %s /a.cfg" % self.HTTP])
+        evidence = calls[2]
+        self.assertEqual(evidence[:2], ("evidence", self.HTTP))
+        self.assertEqual(evidence[2].parent, self.dir / "hangs")   # where device reboots keep theirs
+        self.assertEqual(calls[3:], ["reboot", "box went down"])
+        self.assertEqual(s["status"], "running")                 # not halted: it resumes after the boot
+        self.assertEqual((s["port_reboots"], s["port_reboots_streak"]), (1, 1))
+        self.assertEqual(s["activity"], "rebooting")
+        self.assertEqual(next(iter(s["items"].values()))["status"], "running")
+        # the retries are banked as preparation, not left for the relaunch to
+        # charge to the reboot
+        self.assertIsNone(s["run_prep_started"])
+        self.assertAlmostEqual(s["prep_seconds"], 1200, delta=5)
+        self.assertEqual(s["active_seconds"], 0.0)
+
+    def test_a_second_reboot_in_a_row_is_allowed_a_third_is_not(self):
+        s, calls = self._run(self._reboots, setup=lambda s: s.update(port_reboots_streak=1))
+        self.assertIn("reboot", calls)
+        self.assertEqual(s["port_reboots_streak"], 2)
+        s, calls = self._run(lambda: self.fail("must not reboot"),
+                             setup=lambda s: s.update(port_reboots_streak=2))
+        self.assertNotIn("reboot", calls)
+        self.assertEqual(s["status"], "halted")
+        self.assertTrue(s["halt_reason"].startswith("could not start session for /a.cfg"))
+        self.assertIn("2 reboot(s) in a row", s["halt_reason"])
+        self.assertEqual(fc.halt_kind(s["halt_reason"]), "port")
+
+    def test_a_port_another_program_listens_on_halts(self):
+        why = "pid 4242 listens on port 56758: python3 triage.py run x"
+        s, calls = self._run(lambda: self.fail("must not reboot"), holder=(False, why))
+        self.assertNotIn("reboot", calls)
+        self.assertFalse([c for c in calls if isinstance(c, tuple)])  # no evidence either
+        self.assertEqual(s["status"], "halted")
+        self.assertTrue(s["halt_reason"].startswith("could not start session for /a.cfg"))
+        self.assertIn(why, s["halt_reason"])
+        # the quoted command names triage, but this is the box's problem: the box stops
+        self.assertEqual(fc.halt_kind(s["halt_reason"]), "port")
+        self.assertEqual(fc.box_next_move("halted", s["halt_reason"])[0], "stop")
+
+    def test_a_campaign_can_turn_the_reboot_off(self):
+        s, calls = self._run(lambda: self.fail("must not reboot"), reboot_on_busy_port=False)
+        self.assertEqual(calls, ["ensure_running"])              # the holder is not even looked at
+        self.assertEqual(s["status"], "halted")
+        self.assertEqual(s["halt_reason"], str(fc.PortBusy("/a.cfg", self.HTTP)))
+
+    def test_a_busy_port_the_box_cannot_reboot_from_halts_and_says_how_to_fix_it(self):
+        s, calls = self._run(lambda: "sudo: a password is required")
+        self.assertEqual(calls[-1], "reboot")
+        self.assertEqual(s["status"], "halted")
+        self.assertTrue(s["halt_reason"].startswith("could not start session for /a.cfg"))
+        self.assertIn("password is required", s["halt_reason"])
+        self.assertIn("resume camp", s["halt_reason"])
+        self.assertIn("NOPASSWD: /sbin/shutdown -r now", s["halt_reason"])
+        self.assertEqual(fc.halt_kind(s["halt_reason"]), "port")
+        self.assertEqual(fc.box_next_move("halted", s["halt_reason"])[0], "stop")
+
+
 class BootFailureTest(unittest.TestCase):
     """The PMU counts failed boots across resets; enough in a row and the Mac
     comes up in recoveryOS (Panic Medic), where nothing restarts the campaign.
@@ -3417,7 +3676,10 @@ class HaltedHeadlineTest(unittest.TestCase):
                 ("triage stuck on S after 40 boots (job j)", "triage"),
                 ("triage job j hung and the box must be rebooted, but ...", "triage"),
                 ("every item reached max_crashes", "max_crashes"),
-                ("could not start session for x.cfg", "error"), (None, "?")]:
+                ("could not start session for x.cfg", "error"), (None, "?"),
+                ("could not start session for x.cfg: http 127.0.0.1:56758 still busy after 6 "
+                 "retries; not rebooting: pid 9 listens on port 56758: python3 triage.py run",
+                 "port")]:
             self.assertEqual(fc.halt_kind(reason), kind, reason)
         s = fc.init_state("camp")
         s.update(activity="halted", halt_reason="brake: STOP")

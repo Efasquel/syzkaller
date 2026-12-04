@@ -48,6 +48,7 @@ import pwd
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -57,8 +58,16 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 SESSION = SCRIPT_DIR / "fuzz-session.py"
 SESSION_EXIT_PORT_BUSY = 75     # fuzz-session start/resume: http port still busy
-PORT_BUSY_RETRIES = 3
+# fuzz-session itself waits up to 120 s for a port nothing listens on, so each
+# retry costs about 3 minutes and the whole window about 20. Three retries (~9
+# min) were not enough on 03/12/2026: after a hang the bind was refused, with
+# no listener, for over 11 minutes -- macOS keeps a connection whose peer went
+# away for up to keepcnt 8 x keepintvl 75 s = 600 s -- and the campaign halted,
+# leaving the box idle for 18 h. Past the window the driver reboots the box
+# (free_port_by_reboot) rather than halt.
+PORT_BUSY_RETRIES = 6
 PORT_BUSY_RETRY_SECONDS = 60
+PORT_REBOOT_STREAK_MAX = 2      # reboots in a row that did not free it: halt
 TRIAGE = SCRIPT_DIR / "triage.py"
 RESULTS = SCRIPT_DIR / "fuzz-results.py"
 BUG_REGISTRY = SCRIPT_DIR / "bug_registry.py"
@@ -238,6 +247,13 @@ DEFAULTS = {
     # hung probe. Set false in a campaign's limits to halt instead -- e.g. when
     # running a campaign by hand on a machine you are working on.
     "reboot_on_held_device": True,
+    # The manager's http port can stay busy after a stop for longer than the
+    # driver's retries wait (PORT_BUSY_RETRIES): connections still closing, or
+    # our own manager left behind and unkillable. Both end with a reboot, so the
+    # driver reboots (free_port_by_reboot), at most twice in a row, and never
+    # for a port some other program listens on. false halts instead, as
+    # reboot_on_held_device does.
+    "reboot_on_busy_port": True,
     # Boot-failure guard (settle_after_boot; lib/bootinfo explains Panic Medic).
     # After a boot the driver waits this long for the PMU's boot-error counters
     # to read zero -- macOS clears them about ten seconds in -- so that a panic
@@ -1188,7 +1204,10 @@ def activity_seconds(s):
 # kind is what you need first -- "did I do this, did the brake, or did the
 # breaker" -- and it is derived here rather than stored so every halt path,
 # including the ones in other commands, gets it for free.
-HALT_KINDS = (("brake", "brake:"), ("device", "hold the coverage device"),
+# "port" right after the brake: its reason quotes whatever holds the port, and
+# a command line naming triage would otherwise read as a halt the box moves on from.
+HALT_KINDS = (("brake", "brake:"), ("port", "still busy after"),
+              ("device", "hold the coverage device"),
               ("boot", "failed boots in a row"),
               ("user", "by user"), ("crash-loop", "crash loop"),
               ("disk", "low disk"), ("startup", "failed to start"),
@@ -2550,6 +2569,18 @@ def advance_triage(s, d):
 
 
 # --- the loop ----------------------------------------------------------------
+class PortBusy(RuntimeError):
+    """ensure_running could not start cfg's manager because its http port was
+    still busy after every retry. A RuntimeError, so a caller that does not
+    look for it halts as before; cmd_run may reboot for it instead."""
+
+    def __init__(self, cfg, http):
+        self.cfg = cfg
+        self.http = http
+        super().__init__("could not start session for %s: http %s still busy after "
+                         "%d retries" % (cfg, http or "(unknown)", PORT_BUSY_RETRIES))
+
+
 def ensure_running(s, cfg, d=None):
     """Make sure a live session exists for cfg; resume if a record exists.
 
@@ -2620,7 +2651,8 @@ def ensure_running(s, cfg, d=None):
         rc, _ = session(verb, target, "--force")
         # The http port still busy is transient (sockets of the manager just
         # stopped are still closing): fuzz-session already waited, so wait
-        # some more and retry instead of halting the campaign over it.
+        # some more and retry instead of halting the campaign over it. A port
+        # still busy after all of them is PortBusy, which cmd_run may reboot for.
         for attempt in range(1, PORT_BUSY_RETRIES + 1):
             if rc != SESSION_EXIT_PORT_BUSY:
                 break
@@ -2632,8 +2664,15 @@ def ensure_running(s, cfg, d=None):
             # fall back to a fresh start if resume failed (e.g. no record)
             if verb == "resume" and rc != SESSION_EXIT_PORT_BUSY:
                 rc, _ = session("start", cfg, "--force")
+            if rc == SESSION_EXIT_PORT_BUSY:
+                conf = read_cfg(cfg)
+                raise PortBusy(cfg, (conf.get("http") if isinstance(conf, dict) else None)
+                               or info.get("http"))
             if rc != 0:
                 raise RuntimeError("could not start session for %s" % cfg)
+        # A manager started: whatever held the port is gone, so the next busy
+        # port starts a new streak of reboots (cmd_run, free_port_by_reboot).
+        s["port_reboots_streak"] = 0
         info = inspect(sid)
     s["session_id"] = sid
     s["current_config"] = cfg
@@ -3428,6 +3467,29 @@ def cmd_run(name):
                fmt_hms(s.get("triage_seconds")), fmt_hms(s.get("overhead_seconds"))))
         try:
             ensure_running(s, cfg, d)
+        except PortBusy as e:
+            # The port outlived every retry (03/12/2026: nothing listened for
+            # over 11 minutes, and the halt left the box idle for 18 h). When
+            # nothing listens, or only our own manager does, a reboot frees it
+            # and the relaunched driver resumes this item; anything else halts.
+            reason = str(e)
+            if d.get("reboot_on_busy_port", True):
+                ok, holder = port_holder(e.http, e.cfg)
+                streak = s.get("port_reboots_streak", 0)
+                if not ok:
+                    reason = "%s; not rebooting: %s" % (e, holder)
+                elif streak >= PORT_REBOOT_STREAK_MAX:
+                    reason = ("%s; not rebooting: %d reboot(s) in a row did not free it (%s)"
+                              % (e, streak, holder))
+                else:
+                    reason = free_port_by_reboot(
+                        s, e, holder,
+                        item_paths(name, item)["dir"] if d.get("layout") == "plan" else None)
+            s["status"] = "halted"
+            s["halt_reason"] = reason
+            save_state(s)
+            log("HALT: %s" % reason)
+            return
         except RuntimeError as e:
             s["status"] = "halted"
             s["halt_reason"] = str(e)
@@ -3779,6 +3841,127 @@ def free_device_by_reboot(s, d, held, item_dir=None, charge=True):
     return ("executor pid(s) %s hold the coverage device and the box could not reboot "
             "(%s). Reboot it, then `fuzz-campaign.py resume %s`. %s"
             % (", ".join(str(p) for p in pids), why, s.get("name"), sudoers_hint()))
+
+
+# --- a busy http port ------------------------------------------------------------
+def _listen_pids(port):
+    """Pids listening on TCP `port` (lsof), or None when lsof failed."""
+    try:
+        p = subprocess.run(["/usr/sbin/lsof", "-nP", "-t", "-iTCP:%d" % port, "-sTCP:LISTEN"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return [int(x) for x in (p.stdout or "").split() if x.isdigit()]
+
+
+def _proc_args(pid):
+    """`pid`'s command line as ps shows it, "" when it is gone or unreadable."""
+    try:
+        return subprocess.run(["/bin/ps", "-o", "args=", "-p", str(int(pid))],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=15).stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+
+
+def _port_refuses(host, port):
+    """True when a connect to host:port is refused, i.e. nothing listens on it
+    at all -- not even a process of another user, which lsof does not show."""
+    try:
+        socket.create_connection((host or "127.0.0.1", port), timeout=5).close()
+        return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+
+
+def _manager_config(args):
+    """The -config of a syz-manager command line, resolved; None for anything else."""
+    toks = (args or "").split()
+    if not toks or Path(toks[0]).name != "syz-manager" or "-config" not in toks:
+        return None
+    i = toks.index("-config") + 1
+    return Path(toks[i]).resolve() if i < len(toks) else None
+
+
+def port_holder(http, cfg):
+    """Whether a reboot is ours to make for cfg's busy http port, and why:
+    (True, why) when nothing listens -- the bind is refused only by connections
+    of the stopped manager that are still closing -- or when every listener is
+    a syz-manager running this very config (our own, left behind or
+    unkillable). (False, why) for any other listener, or when it cannot be
+    told: another program's port is not ours to take, and after a reboot it
+    would take it again."""
+    host, _, port = (http or "").rpartition(":")
+    if not port.isdigit():
+        return False, "cannot tell what holds http %r" % http
+    port = int(port)
+    pids = _listen_pids(port)
+    if pids is None:
+        return False, "lsof failed: cannot tell what holds port %d" % port
+    if not pids:
+        if not _port_refuses(host, port):
+            return False, ("port %d accepts connections but lsof shows no listener "
+                           "(another user's process?)" % port)
+        return True, ("nothing listens on port %d (connections of the stopped manager "
+                      "still closing)" % port)
+    own = Path(cfg).resolve()
+    for pid in pids:
+        args = _proc_args(pid)
+        if _manager_config(args) != own:
+            return False, "pid %d listens on port %d: %s" % (pid, port, args or "(gone?)")
+    return True, ("pid(s) %s listening on port %d are this item's own syz-manager"
+                  % (", ".join(str(p) for p in pids), port))
+
+
+def save_port_evidence(http, out):
+    """What holds the port, kept under `out` before the reboot erases it.
+    Best-effort: evidence that cannot be written must not stop the reboot."""
+    port = (http or "").rpartition(":")[2]
+    cmds = [("netstat.txt", ["/usr/sbin/netstat", "-anp", "tcp"])]
+    if port.isdigit():
+        cmds.insert(0, ("lsof.txt", ["/usr/sbin/lsof", "-nP", "-iTCP:%s" % port]))
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        log("port evidence not saved (%s)" % e)
+        return
+    for fname, cmd in cmds:
+        try:
+            with open(out / fname, "w") as f:
+                f.write("$ %s\n" % " ".join(cmd))
+                f.flush()
+                subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=30)
+        except (OSError, subprocess.SubprocessError) as e:
+            log("port evidence %s not saved (%s)" % (fname, e))
+    log("port evidence -> %s" % out)
+
+
+def free_port_by_reboot(s, busy, holder, item_dir=None):
+    """The manager's http port outlived every retry (`busy`, a PortBusy) and
+    what keeps it busy is ours to clear (`holder`, port_holder's why): keep what
+    holds it, then reboot. Returns only when the reboot did not happen, with the
+    halt reason; after a reboot the agent relaunches the driver, which resumes
+    the running item on a free port. cmd_run calls it PORT_REBOOT_STREAK_MAX
+    times in a row at most: a port that many reboots did not free is something
+    a reboot cannot fix."""
+    log("http %s still busy after %d retries: %s; only a reboot frees it"
+        % (busy.http, PORT_BUSY_RETRIES, holder))
+    save_port_evidence(busy.http, Path(item_dir or STATE_DIR) / "hangs"
+                       / time.strftime("%Y%m%d-%H%M%S"))
+    s["port_reboots"] = s.get("port_reboots", 0) + 1
+    s["port_reboots_streak"] = s.get("port_reboots_streak", 0) + 1
+    # The retries were preparation of a run that never started. Banked now;
+    # left open, the relaunch would charge them to the reboot, past its cap.
+    close_run(s, {}, time.time())
+    set_activity(s, "rebooting", "to free http %s" % busy.http, save=False)
+    save_state(s)
+    log("rebooting to free http %s: %s" % (busy.http, " ".join(tri.REBOOT_CMD)))
+    why = request_reboot()
+    return ("%s, and the box could not reboot to free it (%s). Reboot it, then "
+            "`fuzz-campaign.py resume %s`. %s" % (busy, why, s.get("name"), sudoers_hint()))
 
 
 # --- fresh boot ----------------------------------------------------------------
@@ -5194,6 +5377,12 @@ def cmd_doctor(name):
                     "device will halt the campaign until someone reboots. Add to "
                     "/etc/sudoers.d/fuzz: `%s ALL=(root) NOPASSWD: /sbin/shutdown -r now`"
             % (me, me))
+    if not d.get("reboot_on_busy_port", True):
+        add("INFO", "reboot_on_busy_port is off: a manager http port still busy after "
+                    "the retries halts the campaign instead of rebooting the box")
+    elif can_reboot():
+        add("OK", "the box reboots by itself when the manager's http port stays busy "
+                  "after the retries (limits.reboot_on_busy_port: false turns that off)")
     if can_reboot():
         add("OK", "triage can reboot after a hang (sudo -n %s)" % " ".join(tri.REBOOT_CMD[2:]))
     else:
@@ -5267,6 +5456,7 @@ def _set_status(name, status, reason=None):
         s["resumed_at"] = now_iso()     # the halt ends here; see gap_origin
         s["consec_fast_crashes"] = 0
         s["startup_failures"] = 0
+        s["port_reboots_streak"] = 0    # the operator looked: reboots for the port may start over
         # Nothing runs until the agent relaunches the driver; say so rather than
         # leaving "HALTED" under a status that reads "running".
         set_activity(s, "waiting", "resumed; waiting for the driver to relaunch",
