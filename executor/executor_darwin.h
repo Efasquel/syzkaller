@@ -107,6 +107,9 @@ static void cover_open(cover_t* cov, bool extra)
 			fail("FUZZER_IOCTL_MAP failed");
 		if (mc.ptr == 0)
 			fail("FUZZER_IOCTL_MAP returned NULL pointer");
+		// Pishi's device is exclusive-open: syz_entitle_* must use this
+		// descriptor, a second open() returns EBUSY.
+		syz_entitle_fd = kcov_fd;
 	}
 
 	cov->fd = kcov_fd;
