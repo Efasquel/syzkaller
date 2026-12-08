@@ -67,9 +67,19 @@ static void os_init(int argc, char** argv, void* data, size_t data_size)
 
 	// int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
 	int prot = PROT_READ | PROT_WRITE;
-	int flags = MAP_ANON | MAP_PRIVATE | MAP_FIXED;
+	int flags = MAP_ANON | MAP_PRIVATE;
 
+	// Ask for the address as a hint first. On some macOS 26 kernels (seen on a
+	// 26.5.2 VM) MAP_FIXED over a range that is not mapped yet is a fatal
+	// DEALLOC_GAP VM guard exception: the executor is SIGKILLed before it runs a
+	// single call. The data area is free at startup, so the hint is honoured;
+	// MAP_FIXED stays as the fallback for a kernel that does not honour it.
 	void* got = mmap(data, data_size, prot, flags, -1, 0);
+	if (got != data) {
+		if (got != MAP_FAILED)
+			munmap(got, data_size);
+		got = mmap(data, data_size, prot, flags | MAP_FIXED, -1, 0);
+	}
 	if (data != got)
 		failmsg("mmap of data segment failed", "want %p, got %p", data, got);
 
