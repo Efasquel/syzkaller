@@ -1,13 +1,62 @@
 // Adapted from SyzGenPlusPlus
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
+#include <string.h>
 #include <mach/mach.h>
+
+#include <CoreFoundation/CoreFoundation.h>
 
 struct async_reference {
 	mach_port_t port;
 	void (*fptr)(void);
 	uint64 something;
 };
+
+// A service that was attached but never registered (IOAVBFamily's IOAVBNub, made by
+// a driver that publishes it only once hardware shows up) is not matched by
+// IOServiceMatching, yet IOServiceOpen on it works. Fall back to a walk of the
+// service plane; the walk is slow, so its result (found or not) is cached per name.
+#define SYZ_UNREG_CACHE 16
+static struct {
+	char name[64];
+	io_service_t svc;
+} syz_unreg_cache[SYZ_UNREG_CACHE];
+
+static io_service_t syz_service_by_walk(const char* service_name)
+{
+	int i, free_slot = -1;
+	for (i = 0; i < SYZ_UNREG_CACHE; i++) {
+		if (syz_unreg_cache[i].name[0] == 0) {
+			if (free_slot < 0)
+				free_slot = i;
+			continue;
+		}
+		if (strncmp(syz_unreg_cache[i].name, service_name, sizeof(syz_unreg_cache[i].name)) == 0) {
+			if (syz_unreg_cache[i].svc)
+				IOObjectRetain(syz_unreg_cache[i].svc);
+			return syz_unreg_cache[i].svc;
+		}
+	}
+	io_iterator_t it = MACH_PORT_NULL;
+	io_service_t found = MACH_PORT_NULL, o;
+	if (IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane, kIORegistryIterateRecursively, &it) == KERN_SUCCESS) {
+		while ((o = IOIteratorNext(it)) != MACH_PORT_NULL) {
+			if (IOObjectConformsTo(o, service_name)) {
+				found = o;
+				break;
+			}
+			IOObjectRelease(o);
+		}
+		IOObjectRelease(it);
+	}
+	if (free_slot >= 0 && strlen(service_name) < sizeof(syz_unreg_cache[0].name)) {
+		strcpy(syz_unreg_cache[free_slot].name, service_name);
+		syz_unreg_cache[free_slot].svc = found;
+		if (found)
+			IOObjectRetain(found);
+	}
+	return found;
+}
 
 static long __attribute__((unused)) syz_IOServiceOpen(volatile long name, volatile int typ, volatile long port)
 {
@@ -18,6 +67,8 @@ static long __attribute__((unused)) syz_IOServiceOpen(volatile long name, volati
 
 	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
 							   IOServiceMatching(service_name));
+	if (!service)
+		service = syz_service_by_walk(service_name);
 	if (!service) {
 		// A service that never called registerService() is not returned by
 		// matching, but it is in the registry and can be opened (IOAVBNub in
@@ -51,6 +102,67 @@ static long __attribute__((unused)) syz_IOServiceClose(volatile long arg)
 {
 	io_connect_t port = (io_connect_t)arg;
 	return IOServiceClose(port);
+}
+
+// IOConnectSetCFProperties / IORegistryEntrySetCFProperties take a CF object, so the
+// plist the grammar produced (XML, NUL-terminated) is parsed here with CoreFoundation
+// and re-serialized by IOKitLib; the kernel then hands the object to the entry's
+// setProperties override. Bytes CF cannot parse are sent as an OSData.
+static CFTypeRef syz_plist_from_bytes(const char* buf, size_t len)
+{
+	while (len > 0 && buf[len - 1] == 0)
+		len--;
+	CFDataRef d = CFDataCreate(kCFAllocatorDefault, (const UInt8*)buf, len);
+	if (d == NULL)
+		return NULL;
+	CFTypeRef obj = CFPropertyListCreateWithData(kCFAllocatorDefault, d, kCFPropertyListImmutable, NULL, NULL);
+	if (obj == NULL)
+		return d;
+	CFRelease(d);
+	return obj;
+}
+
+static long __attribute__((unused)) syz_IOConnectSetCFProperties(volatile long port, volatile long props, volatile long len)
+{
+	if ((const char*)props == NULL)
+		return -1;
+	CFTypeRef obj = syz_plist_from_bytes((const char*)props, (size_t)len);
+	if (obj == NULL)
+		return -1;
+	kern_return_t kr = IOConnectSetCFProperties((io_connect_t)port, obj);
+	CFRelease(obj);
+	if (kr != kIOReturnSuccess) {
+		errno = kr;
+		return -1;
+	}
+	return 0;
+}
+
+static long __attribute__((unused)) syz_IORegistryEntrySetCFProperties(volatile long name, volatile long props, volatile long len)
+{
+	const char* service_name = (const char*)name;
+	if (service_name == NULL || (const char*)props == NULL)
+		return -1;
+	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service_name));
+	if (!service)
+		service = syz_service_by_walk(service_name);
+	if (!service) {
+		errno = ENOENT;
+		return -1;
+	}
+	CFTypeRef obj = syz_plist_from_bytes((const char*)props, (size_t)len);
+	if (obj == NULL) {
+		IOObjectRelease(service);
+		return -1;
+	}
+	kern_return_t kr = IORegistryEntrySetCFProperties(service, obj);
+	CFRelease(obj);
+	IOObjectRelease(service);
+	if (kr != kIOReturnSuccess) {
+		errno = kr;
+		return -1;
+	}
+	return 0;
 }
 
 static long check_input(long scalar_input, long scalar_inputCnt, long inband_input, long inband_inputCnt,
@@ -142,6 +254,25 @@ static long __attribute__((unused)) syz_IOConnectCallMethod(volatile long arg0, 
 		return -1;
 	}
 
+#if defined(SYZ_DATA_OFFSET) && defined(SYZ_NUM_PAGES) && defined(SYZ_PAGE_SIZE)
+	// Measurement builds only (syz-dev): keep struct inputs over 4 KiB inside the
+	// mapped data area. Above 4 KiB the kernel hands the method an IOMemoryDescriptor
+	// on our own range, and IOHIDResourceDeviceUserClient::createDevice reads it
+	// without checking prepare(): a range syzkaller's size mutation stretched past the
+	// mapping panics the guest (IOGMD "not wired for the IODMACommand"), cutting the
+	// trial short. Campaign builds keep the unclamped call so that bug class stays
+	// findable.
+	if ((size_t)arg5 > 4096) {
+		uintptr_t lo = (uintptr_t)SYZ_DATA_OFFSET, hi = lo + (uintptr_t)SYZ_NUM_PAGES * SYZ_PAGE_SIZE;
+		uintptr_t p = (uintptr_t)arg4;
+		if (p < lo || p >= hi) {
+			errno = EINVAL;
+			return -1;
+		}
+		if ((size_t)arg5 > hi - p)
+			arg5 = (long)(hi - p);
+	}
+#endif
 	ret = IOConnectCallMethod((mach_port_t)arg0, (uint32)arg1,
 				  (const uint64*)arg2, (uint32)arg3,
 				  (const void*)arg4, (size_t)arg5,
@@ -151,6 +282,102 @@ static long __attribute__((unused)) syz_IOConnectCallMethod(volatile long arg0, 
 	errno = ret;
 	if (ret != 0)
 		return -1;
+	return 0;
+}
+
+// syz_IOConnectCallMethodConn: the same call, but on success it returns the
+// connection itself. A grammar declares it returning a sub-typed connection
+// resource (io_connect_X_after_N), so calls that need selector N to have run
+// first on the connection -- a state guard, e.g. "kIOReturnNotOpen until open"
+// -- take that resource and syzkaller orders them after it.
+static long __attribute__((unused)) syz_IOConnectCallMethodConn(volatile long arg0, volatile long arg1, volatile long arg2, volatile long arg3,
+								volatile long arg4, volatile long arg5, volatile long arg6, volatile long arg7, volatile long arg8,
+								volatile long arg9)
+{
+	long ret = syz_IOConnectCallMethod(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9);
+	if (ret != 0)
+		return -1;
+	return arg0;
+}
+
+// syz_IOServiceOpenCall: open a service and run one method on the new connection;
+// returns the connection when both succeed (closing it otherwise). It produces a
+// sub-typed connection (io_connect_X_after_N) from nothing: syzkaller does not
+// create a resource while creating another, so a producer that itself needs an
+// open connection (syz_IOConnectCallMethodConn) often gets a dead one when a
+// program is generated from scratch. The service name and type come in a struct
+// so the call fits the executor's 10 arguments:
+//   struct { const char* name; uint32 type; }
+struct syz_iokit_open_req {
+	const char* name;
+	uint32 type;
+};
+
+static long __attribute__((unused)) syz_IOServiceOpenCall(volatile long req, volatile long arg1, volatile long arg2, volatile long arg3,
+							  volatile long arg4, volatile long arg5, volatile long arg6, volatile long arg7, volatile long arg8,
+							  volatile long arg9)
+{
+	const struct syz_iokit_open_req* r = (const struct syz_iokit_open_req*)req;
+	if (r == NULL || r->name == NULL)
+		return -1;
+	io_connect_t conn = MACH_PORT_NULL;
+	long kr = syz_IOServiceOpen((long)r->name, r->type, (long)&conn);
+	if (kr != 0 || conn == MACH_PORT_NULL) {
+		errno = kr ? kr : ENOENT;
+		return -1;
+	}
+	if (syz_IOConnectCallMethod(conn, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) != 0) {
+		int e = errno;
+		IOServiceClose(conn);
+		errno = e;
+		return -1;
+	}
+	return conn;
+}
+
+// syz_IOServiceOpenNewest: open the most recently registered service matching a
+// class name. A call that creates a service (IOHIDResourceDeviceUserClient's
+// createDevice, a virtual keyboard posted by IOHIDSystem) makes a new instance;
+// IOServiceGetMatchingService would return the first one, often a pre-existing
+// device. The first argument is the producer's (sub-typed) connection: unused here,
+// it makes syzkaller run the producer first. One attempt, no waiting: the services
+// these producers publish are registered by the time the call returns (and a wait
+// costs every program whose producer failed).
+static long __attribute__((unused)) syz_IOServiceOpenNewest(volatile long dep, volatile long name, volatile int typ, volatile long port)
+{
+	const char* service_name = (const char*)name;
+	io_connect_t* port_ptr = (io_connect_t*)port;
+	(void)dep;
+	if (service_name == NULL || port_ptr == NULL)
+		return -1;
+	io_iterator_t it = MACH_PORT_NULL;
+	if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(service_name), &it) != KERN_SUCCESS)
+		return -1;
+	io_service_t best = MACH_PORT_NULL, s;
+	uint64_t best_id = 0;
+	while ((s = IOIteratorNext(it)) != MACH_PORT_NULL) {
+		uint64_t id = 0;
+		IORegistryEntryGetRegistryEntryID(s, &id);
+		if (best == MACH_PORT_NULL || id > best_id) {
+			if (best != MACH_PORT_NULL)
+				IOObjectRelease(best);
+			best = s;
+			best_id = id;
+		} else {
+			IOObjectRelease(s);
+		}
+	}
+	IOObjectRelease(it);
+	if (best == MACH_PORT_NULL) {
+		errno = ENOENT;
+		return -1;
+	}
+	kern_return_t kr = IOServiceOpen(best, mach_task_self(), typ, port_ptr);
+	IOObjectRelease(best);
+	if (kr != kIOReturnSuccess) {
+		errno = kr;
+		return -1;
+	}
 	return 0;
 }
 

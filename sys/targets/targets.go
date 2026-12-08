@@ -427,7 +427,7 @@ var List = map[string]map[string]*Target{
 				"-m64",
 				"-Wall",
 				"-stdlib=libc++",
-				"-framework", "IOKit",
+				"-framework", "IOKit", "-framework", "CoreFoundation",
 				// FIXME(HerrSpace): syscall and sprintf were marked as deprecated on macos
 				"-Wno-deprecated-declarations",
 			},

@@ -81,7 +81,9 @@ static void os_init(int argc, char** argv, void* data, size_t data_size)
 
 static intptr_t execute_syscall(const call_t* c, intptr_t a[kMaxArgs])
 {
-	if (c->call == (syscall_t)syz_IOConnectCallMethod || c->call == (syscall_t)syz_IOConnectCallAsyncMethod) {
+	if (c->call == (syscall_t)syz_IOConnectCallMethod || c->call == (syscall_t)syz_IOConnectCallMethodConn ||
+	    c->call == (syscall_t)syz_IOServiceOpenCall ||
+	    c->call == (syscall_t)syz_IOConnectCallAsyncMethod) {
 		iokitcall_t call = (iokitcall_t)c->call;
 		return call(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
 	}

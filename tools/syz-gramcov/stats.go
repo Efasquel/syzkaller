@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/syzkaller/pkg/flatrpc"
 	"github.com/google/syzkaller/pkg/fuzzer/queue"
+	"github.com/google/syzkaller/prog"
 )
 
 // extraCall names coverage from the executor's background threads, which
@@ -33,6 +34,7 @@ type Stats struct {
 	calls    map[string]*callStats
 	curve    []CurvePoint
 	lastCurv int
+	orders   *orderStats
 }
 
 type callStats struct {
@@ -60,7 +62,8 @@ func NewStats() *Stats {
 	return &Stats{
 		start: time.Now(),
 		pcs:   make(map[uint64]bool),
-		calls: make(map[string]*callStats),
+		calls:  make(map[string]*callStats),
+		orders: newOrderStats(),
 	}
 }
 
@@ -91,6 +94,11 @@ func (s *Stats) call(name string) *callStats {
 // first time. names are the program's call names in order, matching
 // res.Info.Calls.
 func (s *Stats) Record(names []string, res *queue.Result) []uint64 {
+	return s.RecordProg(nil, names, res)
+}
+
+// RecordProg is Record, plus the call-ordering evidence when p is known.
+func (s *Stats) RecordProg(p *prog.Prog, names []string, res *queue.Result) []uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.execs++
@@ -98,6 +106,18 @@ func (s *Stats) Record(names []string, res *queue.Result) []uint64 {
 		s.failed++
 		s.sampleCurve()
 		return nil
+	}
+	if p != nil && len(p.Calls) == len(names) {
+		codes := make([]int32, len(names))
+		executed := make([]bool, len(names))
+		for i := range names {
+			if i < len(res.Info.Calls) && res.Info.Calls[i] != nil &&
+				res.Info.Calls[i].Flags&flatrpc.CallFlagExecuted != 0 {
+				codes[i] = res.Info.Calls[i].Error
+				executed[i] = true
+			}
+		}
+		s.orders.record(p, codes, executed)
 	}
 	var fresh []uint64
 	add := func(cs *callStats, pc uint64) {
@@ -212,6 +232,9 @@ type Report struct {
 	// Disabled lists the calls the machine check turned off: they are in
 	// enable_syscalls but never ran.
 	Disabled []string `json:"disabled,omitempty"`
+	// Orders lists calls whose results change once another call has succeeded
+	// on the same connection first (orders.go).
+	Orders []OrderEdge `json:"orders,omitempty"`
 }
 
 type Budget struct {
@@ -297,5 +320,6 @@ func (s *Stats) Report() *Report {
 		rep.Calls = append(rep.Calls, cr)
 	}
 	sort.Slice(rep.Calls, func(i, j int) bool { return rep.Calls[i].Name < rep.Calls[j].Name })
+	rep.Orders = s.orders.edges()
 	return rep
 }

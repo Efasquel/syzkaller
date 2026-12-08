@@ -262,16 +262,17 @@ func (r *runner) Next() *queue.Request {
 	for i, c := range req.Prog.Calls {
 		names[i] = c.Meta.Name
 	}
+	p := req.Prog
 	req.OnDone(func(_ *queue.Request, res *queue.Result) bool {
-		r.onDone(names, res)
+		r.onDone(p, names, res)
 		return true
 	})
 	return req
 }
 
-func (r *runner) onDone(names []string, res *queue.Result) {
+func (r *runner) onDone(p *prog.Prog, names []string, res *queue.Result) {
 	before := r.stats.Execs()
-	fresh := r.stats.Record(names, res)
+	fresh := r.stats.RecordProg(p, names, res)
 	if len(fresh) != 0 {
 		for _, pc := range fresh {
 			fmt.Fprintf(r.coverLog, "0x%x\n", pc)
