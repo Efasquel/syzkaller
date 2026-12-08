@@ -254,25 +254,6 @@ static long __attribute__((unused)) syz_IOConnectCallMethod(volatile long arg0, 
 		return -1;
 	}
 
-#if defined(SYZ_DATA_OFFSET) && defined(SYZ_NUM_PAGES) && defined(SYZ_PAGE_SIZE)
-	// Measurement builds only (syz-dev): keep struct inputs over 4 KiB inside the
-	// mapped data area. Above 4 KiB the kernel hands the method an IOMemoryDescriptor
-	// on our own range, and IOHIDResourceDeviceUserClient::createDevice reads it
-	// without checking prepare(): a range syzkaller's size mutation stretched past the
-	// mapping panics the guest (IOGMD "not wired for the IODMACommand"), cutting the
-	// trial short. Campaign builds keep the unclamped call so that bug class stays
-	// findable.
-	if ((size_t)arg5 > 4096) {
-		uintptr_t lo = (uintptr_t)SYZ_DATA_OFFSET, hi = lo + (uintptr_t)SYZ_NUM_PAGES * SYZ_PAGE_SIZE;
-		uintptr_t p = (uintptr_t)arg4;
-		if (p < lo || p >= hi) {
-			errno = EINVAL;
-			return -1;
-		}
-		if ((size_t)arg5 > hi - p)
-			arg5 = (long)(hi - p);
-	}
-#endif
 	ret = IOConnectCallMethod((mach_port_t)arg0, (uint32)arg1,
 				  (const uint64*)arg2, (uint32)arg3,
 				  (const void*)arg4, (size_t)arg5,
