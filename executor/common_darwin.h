@@ -67,8 +67,6 @@ static long __attribute__((unused)) syz_IOServiceOpen(volatile long name, volati
 
 	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
 							   IOServiceMatching(service_name));
-	if (!service)
-		service = syz_service_by_walk(service_name);
 	if (!service) {
 		// A service that never called registerService() is not returned by
 		// matching, but it is in the registry and can be opened (IOAVBNub in
