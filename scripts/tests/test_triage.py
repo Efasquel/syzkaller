@@ -663,7 +663,7 @@ class RingHangTest(JobFixture, unittest.TestCase):
         self.assertEqual(triage.HANG_MAX_REBOOTS, 30)
         triage.cmd_new("c", str(ring), "ex", "rr", None, None, None, None, None, None,
                        -1, 0, True, job_dir_arg=str(self.tmp / "c"))
-        self.assertEqual(triage.load_job(str(self.tmp / "c"))["stage"], "MERGE")
+        self.assertEqual(triage.load_job(str(self.tmp / "c"))["stage"], triage.CRASH_RING)
 
     def test_the_command_is_hang_ring_over_the_ring(self):
         _, fake = self.play(self.answer(result="no-repro"))
@@ -737,6 +737,153 @@ class RingHangTest(JobFixture, unittest.TestCase):
         p = triage.progress(triage.load_job("j"))
         self.assertEqual((p["step"], p["unit"], p["tested"], p["hits"], p["pending_size"]),
                          ("merged", "call", 2, 1, 2))
+
+
+class CrashRingTest(JobFixture, unittest.TestCase):
+    """A crash job made now runs one stage, CRASH_RING: syz-ring-repro
+    -crash-ring over its own copy of the ring, whose ring_crash.json result
+    decides how the job ends. A probe that hangs is another bug: rebooted for,
+    counted in the job's reboot budget, never the end of the job."""
+
+    def setUp(self):
+        super().setUp()
+        self.st.update(stage=triage.CRASH_RING, crash_ring=True,
+                       hang_max_reboots=triage.HANG_MAX_REBOOTS)
+        triage.save_job(self.st)
+        self.boot = time.time() - 600
+        triage.bootinfo.boot_epoch = lambda: self.boot
+
+    def answer(self, **ring):
+        def write(jdir, cmd):
+            if cmd[0] != "rr":
+                return
+            if ring.get("culprit"):
+                Path(ring["culprit"]).write_text("culprit()\n")
+            (jdir / triage.CRASH_RING_STATE).write_text(json.dumps(dict(ring, kind="ring-crash")))
+        return write
+
+    def test_new_crash_jobs_run_crash_ring_on_a_copy_of_the_ring(self):
+        ring = self.tmp / "ring"
+        (ring / "executing").write_text("id=1\n")
+        triage.cmd_new("c", str(ring), "ex", "rr", None, None, None, None, None, None,
+                       -1, 0, True, target_sig="abcd", job_dir_arg=str(self.tmp / "c"))
+        st = triage.load_job(str(self.tmp / "c"))
+        self.assertEqual((st["stage"], st["crash_ring"], st["merge_pipeline"]),
+                         (triage.CRASH_RING, True, False))
+        self.assertEqual(st["hang_max_reboots"], triage.HANG_MAX_REBOOTS)
+        copy = Path(st["ring_buffer"])
+        self.assertEqual(copy, (self.tmp / "c" / "ring_buffer").resolve())
+        self.assertEqual(st["ring_source"], str(ring.resolve()))
+        self.assertEqual(sorted(p.name for p in copy.iterdir()),
+                         ["executing", "slot_0000.syz", "slot_0001.syz", "slot_0002.syz"])
+        # Fuzzing resumes and overwrites the live ring; the job's copy stays.
+        (ring / "slot_0001.syz").write_text("id=9\nnewer()\n")
+        (ring / "executing").write_text("id=9\n")
+        self.assertEqual((copy / "slot_0001.syz").read_text(), "id=1\nopen()\n")
+        self.assertEqual((copy / "executing").read_text(), "id=1\n")
+
+    def test_the_merge_pipeline_is_kept_behind_an_option(self):
+        ring = self.tmp / "ring"
+        triage.cmd_new("m", str(ring), "ex", "rr", None, None, None, None, None, None,
+                       -1, 0, True, job_dir_arg=str(self.tmp / "m"), merge_pipeline=True)
+        st = triage.load_job(str(self.tmp / "m"))
+        self.assertEqual((st["stage"], st["crash_ring"], st["merge_pipeline"]), ("MERGE", False, True))
+        self.assertEqual(st["ring_buffer"], str(ring.resolve()))     # no copy
+        self.assertIsNone(st["hang_max_reboots"])
+        with self.assertRaises(SystemExit):
+            triage.cmd_new("h", str(ring), "ex", "rr", None, None, None, None, None, None,
+                           -1, 0, True, job_dir_arg=str(self.tmp / "h"), target_hang=True,
+                           merge_pipeline=True)
+
+    def test_the_command_is_crash_ring_gated_on_the_signature(self):
+        _, fake = self.play(self.answer(result="no-repro"))
+        cmd = fake.calls[0]
+        self.assertIn("-crash-ring", cmd)
+        self.assertNotIn("-hang-ring", cmd)
+        self.assertNotIn("-target_hang", cmd)
+        self.assertEqual(cmd[cmd.index("-target_sig") + 1], "abcd")
+        self.assertIn("-confirm_cmd", cmd)
+        self.assertEqual(cmd[cmd.index("-state") + 1], str(self.jdir / triage.CRASH_RING_STATE))
+        self.assertEqual(cmd[-1], self.st["ring_buffer"])
+
+    def test_a_ring_that_does_not_crash_is_no_repro(self):
+        st, _ = self.play(self.answer(result="no-repro", slots=[{}, {}]))
+        self.assertEqual((st["stage"], st["stuck_at"], st["stuck_kind"]),
+                         (triage.STUCK, triage.CRASH_RING, "no-repro"))
+        self.assertIn("2 slot(s)", st["stuck_reason"])
+        self.assertIsNone(triage.result_path(st))
+
+    def test_a_verified_culprit_is_done_with_its_bench_call(self):
+        st, _ = self.play(self.answer(result="verified", format="syz", via="merged",
+                                      culprit=str(self.jdir / "culprit.syz"),
+                                      bench_call="syz_IOConnectCallMethod$X_2",
+                                      selectors=["syz_IOConnectCallMethod$X_1",
+                                                 "syz_IOConnectCallMethod$X_2"]))
+        self.assertEqual(st["stage"], "DONE")
+        self.assertEqual(st["bench_call"], "syz_IOConnectCallMethod$X_2")
+        self.assertEqual(Path(st["final_culprit"]).read_text(), "culprit()\n")
+        self.assertEqual(triage.result_path(st), st["final_culprit"])
+
+    def test_an_unverified_culprit_is_a_lead(self):
+        st, _ = self.play(self.answer(result="unverified", format="multi-slot", via="slots",
+                                      culprit=str(self.jdir / "culprit.syz")))
+        self.assertEqual((st["stage"], st["stuck_kind"]), (triage.STUCK, "unverified"))
+        self.assertEqual(Path(triage.result_path(st)).name, "crash_lead.syz")
+
+    def test_no_answer_yet_resumes(self):
+        st, _ = self.play(self.answer(step="slots"))
+        self.assertEqual(st["stage"], triage.CRASH_RING)
+
+    def hung(self):
+        def write(jdir, cmd):
+            if cmd[0] == "rr":
+                (jdir / "crash_slot_state.json").write_text(json.dumps(
+                    {"memo": {"7": True}, "hanging": "4", "hanging_at": time.time(),
+                     "crash_ring": True}))
+                (jdir / "hang.syz").write_text("a()\nb()\n")
+        return write
+
+    def test_a_hang_is_another_bug_rebooted_for_and_the_job_goes_on(self):
+        triage.REBOOT_ON_HANG = True
+        for _ in range(triage.MAX_HANGS + 1):
+            st, fake = self.play(self.hung(), rc=1)
+            st.pop("needs_reboot", None)            # the reboot "happened"
+            triage.save_job(st)
+        self.assertEqual(st["stage"], triage.CRASH_RING)   # never STUCK on hangs
+        self.assertEqual(fake.calls[-1], triage.REBOOT_CMD)
+        self.assertEqual(st["hangs"][0]["unit"], "slot:4")
+        self.assertTrue(all(h["other"] and not h.get("found") for h in st["hangs"]))
+        self.assertEqual(Path(st["hangs"][0]["program"]).read_text(), "a()\nb()\n")
+
+    def run_on_boot(self, boot):
+        self.boot = boot
+        triage.subprocess.run = FakeRingRepro(self.jdir, lambda j, c: None, rc=1)
+        triage.cmd_run("j")
+        return triage.load_job("j")
+
+    def test_every_reboot_counts_against_the_budget(self):
+        st = self.run_on_boot(1000)
+        st = self.run_on_boot(2000)
+        self.assertEqual(triage.reboots_spent(st), 1)
+        self.assertEqual(st["stage"], triage.CRASH_RING)
+
+    def test_the_reboot_budget_ends_the_job_crash_budget(self):
+        self.st["boots"] = [1000 + 100 * i for i in range(triage.HANG_MAX_REBOOTS)]
+        triage.save_job(self.st)
+        st = self.run_on_boot(1000 + 100 * triage.HANG_MAX_REBOOTS)
+        self.assertEqual((st["stage"], st["stuck_kind"]), (triage.STUCK, "crash-budget"))
+        self.assertIn("budget of %d reboots" % triage.HANG_MAX_REBOOTS, st["stuck_reason"])
+        self.assertIsNone(triage.result_path(st))
+        self.assertIn("crash-budget", triage.NO_CULPRIT_KINDS)
+
+    def test_progress_reads_the_crash_stage_files(self):
+        (self.jdir / triage.CRASH_RING_STATE).write_text(json.dumps({"step": "merged"}))
+        (self.jdir / "merged_state.json").write_text(json.dumps({"n_units": 9, "memo": {}}))
+        (self.jdir / "crash_merged_state.json").write_text(json.dumps(
+            {"n_units": 4, "memo": {"1": False, "f": True}, "attempting": "3"}))
+        p = triage.progress(triage.load_job("j"))
+        self.assertEqual((p["step"], p["unit"], p["units"], p["tested"], p["hits"],
+                          p["pending_size"]), ("merged", "call", 4, 2, 1, 2))
 
 
 class ProgressTest(unittest.TestCase):
@@ -866,16 +1013,16 @@ class PathAddressed(unittest.TestCase):
     def test_run_accepts_a_path_and_persists_back_into_the_dir(self):
         jdir = (self.tmp / "job").resolve()
         self._new("t3", job_dir_arg=str(jdir))
-        # Stub the stage runner: prove run resolves the job by path, advances it,
-        # and saves back into the dir -- no device work.
+        # Stub the stage runner (a new crash job's, CRASH_RING): prove run resolves
+        # the job by path, advances it, and saves back into the dir -- no device work.
         seen = []
 
-        def fake_merge(st):
+        def fake_stage(st):
             seen.append(st["name"])
             st["stage"] = "DONE"
             triage.save_job(st)
-        self.addCleanup(setattr, triage, "run_merge", triage.run_merge)
-        triage.run_merge = fake_merge
+        self.addCleanup(setattr, triage, "run_crash_ring", triage.run_crash_ring)
+        triage.run_crash_ring = fake_stage
         self.addCleanup(setattr, triage.bootinfo, "boot_epoch",
                         triage.bootinfo.boot_epoch)
         triage.bootinfo.boot_epoch = lambda: time.time()

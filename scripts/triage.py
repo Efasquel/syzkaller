@@ -8,11 +8,27 @@ subset that reproduces panics the kernel, which kills this driver. So the driver
 is written to advance as far as one boot allows and resume on the next launch,
 with a launchd agent (install) relaunching it after every reboot.
 
-Stages:
+A crash job has one device stage, CRASH_RING: syz-ring-repro -crash-ring over
+a COPY of the ring (taken into the job dir at `new`, executing marker
+included: the workdir ring is overwritten as soon as fuzzing resumes) up to
+the program executing at the panic. It replays the ring, finds the slots the
+panic needs, statically reduces and probes their merged program, reduces its
+method calls, and verifies (see ringhang.go). Each positive is a panic, so a
+reboot; a probe that hangs is another bug, diagnosed and rebooted for, which
+the minimizer then records as not reproducing -- it does not end the job.
+The job is bounded by the same reboot budget as a hang job (hang_max_reboots,
+HANG_MAX_REBOOTS), counting every reboot (positives, the verification, hangs);
+past it the job ends STUCK "crash-budget". See run_crash_ring.
+
+`new --merge-pipeline` keeps the old crash path instead (stored in the job):
   MERGE          syz-ring-repro -merge -static   (offline: no device, no reboot)
   MINIMIZE_CONN  syz-ring-repro -minimize-conn    (device; reboots on each crash)
   MINIMIZE_CALLS syz-ring-repro -minimize-calls   (device; reboots on each crash)
   DONE           minimal culprit.syz verified
+It merges the WHOLE ring into one program and searches its connections; on a
+real campaign that was 272 calls on 79 connections, and 33k probes over two
+hours (every subset of up to 3 connections) never ran the full program once
+and never reproduced. Crash jobs created before CRASH_RING keep this path.
 
 A job made with --target-hang minimizes toward a HANG instead of a panic, in
 one stage of its own, HANG_RING: syz-ring-repro -hang-ring over the ring up to
@@ -84,9 +100,18 @@ HANG_RING = "HANG_RING"
 HANG_RING_STATE = "ring_hang.json"
 HANG_RING_STAGE_FILES = ("slot_state.json", "merged_state.json", "xcall_state.json")
 
+# CRASH_RING is the one device stage of a crash job (unless made with
+# --merge-pipeline): syz-ring-repro -crash-ring, the same pipeline with a panic
+# as the positive, writing its answer to ring_crash.json. Its stage checkpoints
+# carry a prefix, so they are never a hang job's. Not in STAGES either.
+CRASH_RING = "CRASH_RING"
+CRASH_RING_STATE = "ring_crash.json"
+CRASH_RING_STAGE_FILES = tuple("crash_" + f for f in HANG_RING_STAGE_FILES)
+
 # How a job's STUCK is read by whoever benches its result. These kinds have no
-# culprit worth benching: the "culprit" is the whole merged program or ring.
-NO_CULPRIT_KINDS = ("no-repro", "ring-only", "ring-unverified", "ring-other")
+# culprit worth benching: the "culprit" is the whole merged program or ring, or
+# (crash-budget) nothing verified before the reboot budget ran out.
+NO_CULPRIT_KINDS = ("no-repro", "ring-only", "ring-unverified", "ring-other", "crash-budget")
 
 # A program that hangs wedges the executor in the kernel, holding the coverage
 # device until the box reboots. Each hang costs one reboot; after MAX_HANGS in a
@@ -104,6 +129,9 @@ MAX_HANGS = 3
 # Mac to Recovery counts boots that FAIL, not reboots; README "Failed boots").
 # Past the budget the job ends STUCK ("hang-budget") with the smallest program
 # seen to hang. Per job: `new --hang-max-reboots`, stored as hang_max_reboots.
+# A CRASH_RING job has the same budget, under the same key: there every positive
+# is a panic, and every panic -- like each hang a probe runs into -- is a reboot.
+# Past it that job ends STUCK "crash-budget".
 HANG_MAX_REBOOTS = 30
 SESSION = SCRIPT_DIR / "fuzz-session.py"
 # Needs a sudoers rule for the running user (see fuzz-run-setup.md):
@@ -465,18 +493,37 @@ def hung_since(state_json, started):
 
 
 def hang_budget(st):
-    """The reboots a --target-hang job may spend (its hang_max_reboots)."""
+    """The reboots a --target-hang or CRASH_RING job may spend (its
+    hang_max_reboots)."""
     return st.get("hang_max_reboots") or HANG_MAX_REBOOTS
 
 
-def ring_hung_since(st, started):
-    """The unit that hung in a -hang-ring run launched at `started`, from
-    whichever stage checkpoint recorded it, or None."""
-    for name in HANG_RING_STAGE_FILES:
+def ring_hung_since(st, started, files=HANG_RING_STAGE_FILES):
+    """The unit that hung in a -hang-ring (or, with CRASH_RING_STAGE_FILES,
+    -crash-ring) run launched at `started`, from whichever stage checkpoint
+    recorded it, labelled by its stage ("slot:5"), or None."""
+    for name in files:
         hung = hung_since(job_dir(st) / name, started)
         if hung:
-            return "%s:%s" % (name.split("_")[0], hung)
+            return "%s:%s" % (name[:-len("_state.json")].rsplit("_", 1)[-1], hung)
     return None
+
+
+def take_ring_answer(st, r):
+    """Copy what the campaign reads from a -hang-ring/-crash-ring answer (r, the
+    tool's -state JSON) into the job."""
+    st["ring_result"] = r.get("result")
+    st["culprit_format"] = r.get("format")
+    st["ring_slot_culprit"] = r.get("slot_culprit")
+    # The culprit's last method/trap call, which the campaign benches, and the
+    # async calls that make that choice uncertain (ringhang.go benchCall).
+    st["bench_call"] = r.get("bench_call")
+    st["async_calls"] = r.get("async_calls") or []
+    # What the campaign's known-hangs list records for a verified culprit.
+    st["calls"] = r.get("calls")
+    st["selectors"] = r.get("selectors")
+    st["verified_at"] = r.get("verified_at")
+    st["verified_boot"] = r.get("verified_boot")
 
 
 def run_hang_ring(st):
@@ -514,18 +561,7 @@ def run_hang_ring(st):
     if not result:
         log("%s: no answer yet; will resume" % HANG_RING)
         return
-    st["ring_result"] = result
-    st["culprit_format"] = r.get("format")
-    st["ring_slot_culprit"] = r.get("slot_culprit")
-    # The culprit's last method/trap call, which the campaign benches, and the
-    # async calls that make that choice uncertain (ringhang.go benchCall).
-    st["bench_call"] = r.get("bench_call")
-    st["async_calls"] = r.get("async_calls") or []
-    # What the campaign's known-hangs list records for a verified culprit.
-    st["calls"] = r.get("calls")
-    st["selectors"] = r.get("selectors")
-    st["verified_at"] = r.get("verified_at")
-    st["verified_boot"] = r.get("verified_boot")
+    take_ring_answer(st, r)
     if result == "no-repro":
         st["stage"] = STUCK
         st["stuck_at"] = HANG_RING
@@ -554,6 +590,75 @@ def run_hang_ring(st):
         log("%s: STUCK -- %s" % (HANG_RING, st["stuck_reason"]))
     else:
         log("%s done -> %s (%s)" % (HANG_RING, st["final_culprit"], result))
+
+
+def run_crash_ring(st):
+    """Drive syz-ring-repro -crash-ring for this boot (a crash job's one stage).
+
+    The tool runs every step it can on this boot, checkpointing each; a probe
+    that reproduces panics the box, which kills this driver too, and the next
+    launch resumes. A probe that HANGS is another bug: the tool records it and
+    exits non-zero, and handle_crash_ring_hang captures the stack and reboots
+    (the tool then counts that probe as not reproducing; the job goes on). Its
+    answer is ring_crash.json's "result":
+
+      no-repro       the ring up to the program executing at the panic,
+                     replayed as fuzzed, did not crash: STUCK no-repro.
+      verified       DONE with the minimized culprit; bench_call is its last
+                     method/trap call, the one the campaign benches.
+      unverified     it crashed during the search but not again on its own:
+                     STUCK unverified, the culprit kept as a lead.
+    """
+    state_json = job_dir(st) / CRASH_RING_STATE
+    culprit = job_dir(st) / "culprit.syz"
+    cmd = ringrepro_cmd(st, "-crash-ring", "-state", str(state_json), "-culprit", str(culprit),
+                        *gate_args(st), st["ring_buffer"])
+    log("%s: %s" % (CRASH_RING, " ".join(cmd)))
+    started = time.time()
+    rc = run_probe(st, cmd)
+    reconcile_panics(st)
+    if rc != 0:
+        hung = ring_hung_since(st, started, CRASH_RING_STAGE_FILES)
+        if hung:
+            handle_crash_ring_hang(st, hung)
+            return
+        log("%s: syz-ring-repro exited %d (not complete this boot); will resume" % (CRASH_RING, rc))
+        return
+    r = read_json(state_json) or {}
+    result = r.get("result")
+    if not result:
+        log("%s: no answer yet; will resume" % CRASH_RING)
+        return
+    take_ring_answer(st, r)
+    if result == "no-repro":
+        st["stage"] = STUCK
+        st["stuck_at"] = CRASH_RING
+        st["stuck_kind"] = "no-repro"
+        st["stuck_reason"] = (
+            "the ring up to the program executing at the panic (%d slot(s)), replayed as "
+            "fuzzed in one executor, did not crash: the bug needs state from before the "
+            "ring, or does not reproduce. Nothing minimized to bench."
+            % len(r.get("slots") or []))
+    elif result == "verified" and r.get("culprit") and Path(r["culprit"]).exists():
+        st["final_culprit"] = _stabilize(r["culprit"], job_dir(st) / "final_culprit.syz")
+        st["stage"] = "DONE"
+    elif result == "unverified" and r.get("culprit") and Path(r["culprit"]).exists():
+        st["conn_culprit"] = _stabilize(r["culprit"], job_dir(st) / "crash_lead.syz")
+        st["stage"] = STUCK
+        st["stuck_at"] = CRASH_RING
+        st["stuck_kind"] = "unverified"
+        st["stuck_reason"] = (
+            "a culprit crashed the box during the search but not again on its own; it is "
+            "kept as a lead (%s, via %s)." % (r.get("format"), r.get("via")))
+    else:
+        log("%s: result %r without a culprit file; will resume" % (CRASH_RING, result))
+        return
+    save_job(st)
+    if st["stage"] == STUCK:
+        log("%s: STUCK -- %s" % (CRASH_RING, st["stuck_reason"]))
+    else:
+        log("%s done -> %s (%s, bench %s)"
+            % (CRASH_RING, st["final_culprit"], result, st.get("bench_call")))
 
 
 def run_minimize(st, stage, flag, prog_key, out_key, state_name):
@@ -790,6 +895,23 @@ def replay_verdict(st):
         "window. Nothing here is worth benching." + tail)
 
 
+def copy_ring(src, dst):
+    """Copy a ring buffer -- its slot_*.syz and the executing marker -- to dst,
+    replacing whatever a previous job left there. Returns dst. A ring that IS
+    dst (a job re-created from its own copy) is left as it is."""
+    src, dst = Path(src), Path(dst)
+    if src.resolve() == dst.resolve():
+        return dst
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True)
+    for p in sorted(src.glob("slot_*.syz")):
+        shutil.copy2(p, dst / p.name)
+    if (src / "executing").exists():
+        shutil.copy2(src / "executing", dst / "executing")
+    return dst
+
+
 def preserve_ring(st):
     """Copy the ring buffer into the job, so the reproducer outlives fuzzing."""
     dst = job_dir(st) / "ring"
@@ -908,6 +1030,31 @@ def handle_hang_found(st, where, unit):
     request_reboot(st)
 
 
+def handle_crash_ring_hang(st, unit):
+    """A CRASH_RING probe hung: ANOTHER bug, not the panic being minimized.
+
+    What any hang needs -- capture the stack, reboot to free the device -- and
+    nothing more: syz-ring-repro records the subset as not reproducing on its
+    next launch and the search goes on, so the hang does not end the job
+    (unlike MAX_HANGS in the merge pipeline). It costs one reboot of the job's
+    budget. The hung program is kept under hangs/ as evidence of that bug."""
+    hangs = st.setdefault("hangs", [])
+    n = len(hangs) + 1
+    rec = {"at": now_iso(), "where": CRASH_RING, "unit": unit, "other": True,
+           "diagnosis": diagnose_hang(st, n)}
+    prog = job_dir(st) / "hang.syz"
+    if prog.exists():
+        (job_dir(st) / "hangs").mkdir(parents=True, exist_ok=True)
+        rec["program"] = _stabilize(prog, job_dir(st) / "hangs" / ("%d.syz" % n))
+        rec["calls"] = count_calls(rec["program"])
+    hangs.append(rec)
+    log("%s: subset %s HUNG -- another bug, not the panic being minimized; rebooting, after "
+        "which the search counts it as not reproducing and goes on (%d of at most %d "
+        "reboots spent)" % (CRASH_RING, unit, reboots_spent(st), hang_budget(st)))
+    save_job(st)
+    request_reboot(st)
+
+
 def reboots_spent(st):
     """Reboots a job has run across: the distinct boots it ran on, less the first."""
     return max(0, len(st.get("boots") or []) - 1)
@@ -954,6 +1101,27 @@ def stop_hang_budget(st):
         % (hang_budget(st), st["hang_culprit"]))
     save_job(st)
     log("%s: STUCK -- %s" % (st["stuck_at"], st["stuck_reason"]))
+
+
+def stop_crash_budget(st):
+    """A CRASH_RING job spent its reboot budget: end it STUCK ("crash-budget").
+    Nothing verified, so nothing to bench; the campaign treats the signature
+    as exhausted (its recurrences bench a lead)."""
+    st["stuck_at"] = st["stage"]
+    st["stage"] = STUCK
+    st["stuck_kind"] = "crash-budget"
+    st["stuck_reason"] = (
+        "minimizing the crash spent its budget of %d reboots (panics, the verification "
+        "and %d hang(s)) before converging. Nothing verified to bench."
+        % (hang_budget(st), len(st.get("hangs") or [])))
+    save_job(st)
+    log("%s: STUCK -- %s" % (st["stuck_at"], st["stuck_reason"]))
+
+
+def is_crash_ring(st):
+    """True for a crash job on the CRASH_RING stage (not --merge-pipeline, not
+    made before CRASH_RING existed): the field is set by `new`."""
+    return bool((st or {}).get("crash_ring"))
 
 
 def request_reboot(st):
@@ -1055,6 +1223,8 @@ def advance(st):
         run_replay(st)
     elif stage == HANG_RING:
         run_hang_ring(st)
+    elif stage == CRASH_RING:
+        run_crash_ring(st)
     elif stage in TERMINAL:
         return
     else:
@@ -1077,11 +1247,15 @@ def cmd_run(name, reboot_on_hang=False):
         log("%s: waiting for a reboot (a hung executor holds the coverage device): %s"
             % (name, need.get("why")))
         return
-    if st.get("target_hang") and st["stage"] not in TERMINAL:
+    # A hang job and a crash-ring job are bounded in reboots: each positive is one.
+    if (st.get("target_hang") or is_crash_ring(st)) and st["stage"] not in TERMINAL:
         if note_boot(st):
             save_job(st)
         if reboots_spent(st) >= hang_budget(st):
-            stop_hang_budget(st)
+            if is_crash_ring(st):
+                stop_crash_budget(st)
+            else:
+                stop_hang_budget(st)
     if st["stage"] in TERMINAL:
         log("%s already %s: %s" % (name, st["stage"], result_path(st) or "?"))
         if st["stage"] == STUCK:
@@ -1122,7 +1296,7 @@ def result_path(st):
         return st.get("hang_culprit")
     if kind in ("ring-only", "ring-unverified"):
         return st.get("ring_copy")
-    if kind in ("no-repro", "ring-other"):
+    if kind in ("no-repro", "ring-other", "crash-budget"):
         return None
     return st.get("final_culprit") or st.get("conn_culprit")
 
@@ -1154,14 +1328,16 @@ def progress(st):
                  hits=sum(1 for v in memo.values() if v),
                  untestable=len(ck.get("untestable") or []),
                  pending_size=size, verifying=bool(ck.get("verifying")))
-    elif stage == HANG_RING and st.get("dir"):
-        ring = read_json(job_dir(st) / HANG_RING_STATE) or {}
+    elif stage in (HANG_RING, CRASH_RING) and st.get("dir"):
+        state, prefix = ((HANG_RING_STATE, "") if stage == HANG_RING
+                         else (CRASH_RING_STATE, "crash_"))
+        ring = read_json(job_dir(st) / state) or {}
         step = ring.get("step") or "slots"
         name, unit = {"slots": ("slot_state.json", "slot"),
                       "verify-slots": ("slot_state.json", "slot"),
                       "merged": ("merged_state.json", "call"),
                       "xcall": ("xcall_state.json", "call")}.get(step, ("slot_state.json", "slot"))
-        ck = read_json(job_dir(st) / name) or {}
+        ck = read_json(job_dir(st) / (prefix + name)) or {}
         memo = ck.get("memo") or {}
         pending = ck.get("verifying") or ck.get("attempting")
         try:
@@ -1229,6 +1405,9 @@ def _print_summary(st):
               % (reboots_spent(st), hang_budget(st)))
     else:
         print("target signature : %s" % st.get("target_signature", "(none)"))
+    if is_crash_ring(st):
+        print("pipeline         : %s (%d of %d reboots spent)"
+              % (CRASH_RING, reboots_spent(st), hang_budget(st)))
     print("distinct crashes : %d" % len(sigs))
     for sig, rec in sigs.items():
         mark = " <- target" if sig == st.get("target_signature") else ""
@@ -1242,7 +1421,7 @@ def cmd_new(name, ring_buffer, executor, ringrepro, kcov_device, kext_id,
             sandbox, max_k, os_name, arch, from_off, to_off, force,
             target_sig=None, executor_name=None, campaign=None, config=None,
             fuzzed_kext=None, job_dir_arg=None, target_hang=False,
-            hang_max_reboots=None):
+            hang_max_reboots=None, merge_pipeline=False):
     # With --dir the job lives at <job-dir> with its state in <job-dir>/job.json,
     # so the job (and the item that owns it) is self-contained and nothing needs
     # a unique name. Without it, exactly today's layout: dir triage/<name>, state
@@ -1256,12 +1435,21 @@ def cmd_new(name, ring_buffer, executor, ringrepro, kcov_device, kext_id,
         sp = state_path(name).resolve()
     if target_hang and target_sig:
         die("--target-hang and --target-sig are exclusive: a hang has no panic signature")
+    if target_hang and merge_pipeline:
+        die("--merge-pipeline is a crash path; a --target-hang job runs HANG_RING")
     if sp.exists() and not force:
         die("triage job %s already exists (use --force to overwrite)" % name)
     ring = Path(ring_buffer).expanduser().resolve()
     if not ring.exists():
         die("ring buffer not found: %s" % ring)
     jdir.mkdir(parents=True, exist_ok=True)
+    # A crash job runs CRASH_RING unless asked for the old merge pipeline. It
+    # works on its own copy of the ring: the campaign hands it the session's
+    # live ring_buffer, which fuzzing overwrites as soon as it resumes.
+    crash_ring = not target_hang and not merge_pipeline
+    source = None
+    if crash_ring:
+        source, ring = ring, copy_ring(ring, jdir / "ring_buffer")
 
     flags = {}
     if os_name:
@@ -1289,13 +1477,18 @@ def cmd_new(name, ring_buffer, executor, ringrepro, kcov_device, kext_id,
         # legacy and path-addressed cases are handled the same way everywhere.
         "state_path": str(sp),
         "ring_buffer": str(ring),
+        # The ring the copy was taken from (CRASH_RING), for provenance.
+        "ring_source": str(source) if source else None,
         "ringrepro": str(Path(ringrepro).expanduser().resolve()),
         "executor": str(Path(executor).expanduser().resolve()),
         "flags": flags,
         "from": from_off,
         "to": to_off,
-        # A hang job minimizes over the ring (HANG_RING), a crash job merges it.
-        "stage": HANG_RING if target_hang else "MERGE",
+        # A hang job minimizes over the ring (HANG_RING), and so does a crash job
+        # (CRASH_RING); --merge-pipeline merges the whole ring instead.
+        "stage": HANG_RING if target_hang else CRASH_RING if crash_ring else "MERGE",
+        "crash_ring": crash_ring,
+        "merge_pipeline": bool(merge_pipeline),
         "panic_watermark": time.time(),   # ignore panics from before the job
         # A caller (the coordinator) can pin the target signature up front so the
         # crash gate is active from the first subset; otherwise the first
@@ -1303,8 +1496,9 @@ def cmd_new(name, ring_buffer, executor, ringrepro, kcov_device, kext_id,
         "target_signature": target_sig,
         # Minimize toward a hang instead of a panic (syz-ring-repro -hang-ring).
         "target_hang": bool(target_hang),
-        # This job's reboot budget.
-        "hang_max_reboots": hang_max_reboots or (HANG_MAX_REBOOTS if target_hang else None),
+        # This job's reboot budget (a hang job's, and a crash-ring job's).
+        "hang_max_reboots": hang_max_reboots or (HANG_MAX_REBOOTS if target_hang or crash_ring
+                                                 else None),
         # Provenance: which campaign and config found the bug, and which kext
         # that config fuzzes -- the kext_id flag alone does not say.
         "campaign": campaign, "config": config, "fuzzed_kext": fuzzed_kext,
@@ -1325,6 +1519,8 @@ def cmd_status(name):
     print("stage   : %s" % st["stage"])
     print("dir     : %s" % st["dir"])
     print("ring    : %s" % st["ring_buffer"])
+    if st.get("ring_source"):
+        print("  (copy): of %s" % st["ring_source"])
     for k in ("merged", "conn_culprit", "final_culprit"):
         if st.get(k):
             print("%-8s: %s" % (k, st[k]))
@@ -1500,8 +1696,11 @@ def main():
                         "(stage HANG_RING, syz-ring-repro -hang-ring): a probe that never returns "
                         "reproduces, each costs a reboot; excludes --target-sig")
     n.add_argument("--hang-max-reboots", dest="hang_max_reboots", type=int, default=None,
-                   help="--target-hang: reboots the job may spend before it ends STUCK "
-                        "hang-budget (default %d)" % HANG_MAX_REBOOTS)
+                   help="--target-hang and CRASH_RING jobs: reboots the job may spend before it "
+                        "ends STUCK hang-budget / crash-budget (default %d)" % HANG_MAX_REBOOTS)
+    n.add_argument("--merge-pipeline", dest="merge_pipeline", action="store_true",
+                   help="crash job: the old path (MERGE the whole ring into one program, "
+                        "MINIMIZE_CONN, MINIMIZE_CALLS) instead of CRASH_RING")
     n.add_argument("--campaign", default=None, help="campaign that found the bug")
     n.add_argument("--config", default=None, help="config id that found the bug")
     n.add_argument("--fuzzed-kext", dest="fuzzed_kext", default=None,
@@ -1528,7 +1727,7 @@ def main():
                 args.target_sig, executor_name=args.executor_name,
                 campaign=args.campaign, config=args.config, fuzzed_kext=args.fuzzed_kext,
                 job_dir_arg=args.job_dir, target_hang=args.target_hang,
-                hang_max_reboots=args.hang_max_reboots)
+                hang_max_reboots=args.hang_max_reboots, merge_pipeline=args.merge_pipeline)
     elif args.cmd == "run":
         cmd_run(args.name, reboot_on_hang=args.reboot_on_hang)
     elif args.cmd == "status":
