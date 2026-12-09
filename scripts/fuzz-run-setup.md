@@ -674,11 +674,18 @@ failure, and re-running will not improve it. The job's `stuck_kind` says which:
 
 | kind | what happened | what the campaign does |
 |---|---|---|
-| `unverified` | a connection subset crashed during the search but not when re-run on its own: the bug needs state an earlier program left behind | benches the selectors anyway; the dossier records an *unverified lead* |
-| `no-repro` | no subset reproduced, **and** the ring replayed exactly as fuzzed did not crash either | benches nothing; the signature is *exhausted* |
+| `unverified` | a subset crashed during the search but not when re-run on its own: the bug needs state an earlier program left behind | `CRASH_RING`: benches nothing; the signature is *exhausted*. Merge pipeline: benches the selectors anyway; the dossier records an *unverified lead* |
+| `no-repro` | `CRASH_RING`: the ring up to the program executing at the panic, replayed as fuzzed, did not crash. Merge pipeline: no subset reproduced, **and** the ring replayed exactly as fuzzed did not crash either | benches nothing; the signature is *exhausted* |
+| `crash-budget` | `CRASH_RING` spent its 30 reboots (panics, the verification, hangs) before converging | benches nothing; *exhausted* |
 | `ring-only` | no subset of the merged program reproduced, but the ring replayed as fuzzed crashed twice: merging loses what the bug needs. The ring is kept in the job as `ring/` | benches nothing; *exhausted* |
 | `ring-unverified` / `ring-other` | the ring crashed once only (kept as `ring/` too) / panicked with a different bug | benches nothing; *exhausted* |
-| `hang` | the job hung 3 times (each hang costs a reboot) | benches the hung program under its own quarantine key `hang:<job>` (`hang:t1`); the target is *exhausted* |
+| `hang` | merge pipeline: the job hung 3 times (each hang costs a reboot). A `CRASH_RING` job never ends on hangs: each is another bug, rebooted for, and the probe is then counted as not reproducing | benches the hung program under its own quarantine key `hang:<job>` (`hang:t1`); the target is *exhausted* |
+
+A crash job runs `CRASH_RING` (README-triage.md) unless the campaign's `triage`
+block sets `"merge_pipeline": true`. When it ends `DONE`, only the culprit's LAST
+method/trap call (`bench_call`) is benched, as a *verified* single selector under
+the signature (disabled), the way a hang triage's culprit is; the merge pipeline
+benches every selector its culprit names.
 
 A **hang triage** (a program that wedged the executor while fuzzing, `--target-hang`,
 minimized over the ring up to it) ends differently: `DONE` benches the minimized
@@ -695,8 +702,10 @@ still ends `DONE`, with the connection culprit as the reproducer.
 
 An **exhausted** signature is not triaged again (that would repeat the same answer).
 Its recurrences are counted in the quarantine, and after `tolerate_budget` (4) of them
-the newest program in the ring buffer is benched as an *unverified lead* so it stops
-costing a reboot each time. `fuzz-campaign.py forget-exhausted <campaign> [--sig SIG]`
+the LAST method/trap call of the program executing at the panic (the one the ring's
+`executing` marker names; the newest program in the ring without one) is benched as
+an *unverified lead* so it stops costing a reboot each time -- that one call, not
+every selector of the program. `fuzz-campaign.py forget-exhausted <campaign> [--sig SIG]`
 allows a new triage once the cause is fixed.
 
 If the budget runs out while a job is in progress, the job is finished first, its

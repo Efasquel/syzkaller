@@ -1786,6 +1786,10 @@ def begin_triage(s, d, sig, ring=None, hang=False):
     target = ["--target-hang"] if hang else ["--target-sig", sig]
     if hang and d.get("hang_max_reboots") is not None:
         target += ["--hang-max-reboots", str(d["hang_max_reboots"])]
+    # A crash job runs CRASH_RING; the campaign's triage block can ask for the
+    # old merge pipeline instead.
+    if not hang and tri.get("merge_pipeline"):
+        target += ["--merge-pipeline"]
     args = ["new", job_label(job), "--ring", str(ring)] + target + [
         "--force", "--campaign", s["name"]]
     if idir:
@@ -1896,7 +1900,9 @@ def bench_hang_culprit(s, cfg, key, program, why, bench_call=None, async_calls=N
     trap call. An (async) call breaks the reasoning -- a later call can run
     while it is still blocked -- so it is benched anyway, with a warning naming
     them. Each verified culprit benches its own last call, so a second hang in
-    the same driver escalates to the next call by itself."""
+    the same driver escalates to the next call by itself. A crash culprit
+    verified by CRASH_RING (ring_crash.json) is benched the same way, under its
+    signature: the reasoning holds for the call that panics."""
     if not bench_call:
         bench_call, parsed = last_hang_call(program)
         async_calls = async_calls or parsed
@@ -2262,8 +2268,12 @@ def newest_ring_program(workdir, dst):
 
 def exhausted_recurrence(s, sig, info):
     """An exhausted signature panicked the box again. Count it in the quarantine,
-    and once it has recurred tolerate_budget times, bench the newest ring program
-    as an UNVERIFIED lead -- otherwise nothing ever stops it rebooting the box."""
+    and once it has recurred tolerate_budget times, bench the LAST method/trap
+    call of the program executing at the panic (the ring's executing marker
+    names it; the newest ring program without one) as an UNVERIFIED lead --
+    otherwise nothing ever stops it rebooting the box. One call, not every
+    selector of the program: the calls before it mostly set up state and carry
+    the coverage, and the program it ran in is the one evidence there is."""
     cfg = s.get("current_config")
     if not cfg:
         return
@@ -2276,14 +2286,21 @@ def exhausted_recurrence(s, sig, info):
         log("crash %s: exhausted (%s), not re-triaged; recurrence %d of %d before a "
             "lead is benched" % (sig, why, n, budget))
         return
-    lead = newest_ring_program(info.get("workdir") or "",
-                               evidence_root(s) / "leads" / ("%s_%s.syz" % (sig, timefmt.now_ts())))
+    workdir = info.get("workdir") or ""
+    dst = evidence_root(s) / "leads" / ("%s_%s.syz" % (sig, timefmt.now_ts()))
+    lead = hung_ring_program(workdir, dst) or newest_ring_program(workdir, dst)
     if not lead:
         log("crash %s: exhausted, %d recurrences, but no ring program to bench" % (sig, n))
         return
-    log("crash %s: exhausted (%s) and recurred %d times; benching the newest ring "
-        "program as a lead" % (sig, why, n))
-    bench_lead_program(s, cfg, sig, lead, "newest ring program, recurrence %d" % n)
+    call, _ = last_hang_call(lead)
+    if not call:
+        log("crash %s: exhausted, %d recurrences, but the program executing at the panic (%s) "
+            "names no method or trap call; nothing benched" % (sig, n, lead))
+        return
+    log("crash %s: exhausted (%s) and recurred %d times; benching %s, the last call of the "
+        "program executing at the panic, as a lead" % (sig, why, n, call))
+    bench_lead_program(s, cfg, sig, lead, "last call of the program executing at the panic, "
+                       "recurrence %d" % n, selectors=[call])
 
 
 def triage_seen(s, job):
@@ -2429,9 +2446,15 @@ def advance_triage(s, d):
     # hang_max_reboots); every reboot is an advance, plus the advances that end
     # without one (an executor error, the held-device reboot), so the advance
     # cap must leave room for it or the campaign halts on a job still converging.
+    # A CRASH_RING job has the same budget (its own hang_max_reboots).
     max_boots = d["triage_max_boots"]
     if s.get("triage_hang"):
         max_boots = max(max_boots, (d.get("hang_max_reboots") or tri.HANG_MAX_REBOOTS) + 20)
+    else:
+        job_st = triage_state(job) or {}
+        if tri.is_crash_ring(job_st):
+            max_boots = max(max_boots,
+                            (job_st.get("hang_max_reboots") or tri.HANG_MAX_REBOOTS) + 20)
     if s["triage_boots"] > max_boots:
         s["status"] = "halted"
         s["halt_reason"] = ("triage stuck on %s after %d boots (job %s)"
@@ -2494,6 +2517,10 @@ def advance_triage(s, d):
     #               "the whole program" would disable syscalls on no evidence, so
     #               the signature is recorded as exhausted instead; handle_crash
     #               counts its recurrences and benches a lead after the budget.
+    # A CRASH_RING job (triage.py is_crash_ring) differs in two ways. DONE
+    # benches only the culprit's LAST method/trap call (bench_call), as a
+    # VERIFIED culprit, the way a verified hang is benched; and unverified (and
+    # crash-budget) is exhausted like no-repro: its recurrences bench a lead.
     verified = stage == "DONE"
     kind = None if verified else st.get("stuck_kind")
     sig = s.get("triage_bug_sig")
@@ -2502,16 +2529,20 @@ def advance_triage(s, d):
         log("triage %s STUCK (%s): %s"
             % (job, kind, st.get("stuck_reason", "no verified culprit")))
     hang = bool(s.get("triage_hang"))
+    crash_ring = not hang and tri.is_crash_ring(st)
     if hang:
         # A hang triage: no signature, no bug inventory, never exhausted (the key
         # is in hang_triaged, which is what keeps it from a second triage).
         hang_result = finish_hang_triage(s, d, st, job, cfg)
-    elif kind in tri.NO_CULPRIT_KINDS or kind == "hang":
+    elif kind in tri.NO_CULPRIT_KINDS or kind == "hang" or (crash_ring and not verified):
         if kind == "hang" and d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
             bench_hang(s, job, cfg, st.get("hang_culprit"))
         elif kind == "hang":
             log("  the search kept hanging; NOT benching the hung program "
                 "(unverified; bench_hung_programs off)")
+        elif kind == "unverified":
+            log("  NOT benching: the culprit crashed during the search but not again on "
+                "its own (kept as a lead at %s)" % st.get("conn_culprit"))
         else:
             log("  NOT benching: there is no culprit smaller than the whole ring")
         if sig and sig not in s.setdefault("exhausted_sigs", []):
@@ -2519,9 +2550,20 @@ def advance_triage(s, d):
         if sig:
             s.setdefault("exhausted_why", {})[sig] = kind
             log("  %s recorded as exhausted (%s): not re-triaged; after %d more "
-                "recurrences its newest ring program is benched as an UNVERIFIED "
-                "lead (fuzz-campaign.py forget-exhausted %s to retry)"
+                "recurrences the last call of the program executing at the panic is "
+                "benched as an UNVERIFIED lead (fuzz-campaign.py forget-exhausted %s to retry)"
                 % (sig, kind, qm.DEFAULT_PARAMS["tolerate_budget"], s["name"]))
+    elif crash_ring:
+        culprit = st.get("final_culprit")
+        if culprit and Path(culprit).exists() and sig and cfg:
+            bench_hang_culprit(s, cfg, sig, culprit, "minimized crash culprit, crashes alone",
+                               bench_call=st.get("bench_call"),
+                               async_calls=st.get("async_calls"))
+            # The reproducer goes into the bug inventory as for any verified culprit.
+            attribute_bug(sig, culprit, job, verified)
+        else:
+            log("triage %s %s but missing culprit/sig/config; suppression skipped"
+                % (job, stage))
     else:
         if not verified:
             log("  benching its selectors anyway so fuzzing can continue, but the "
@@ -2560,6 +2602,7 @@ def advance_triage(s, d):
     log("triage %s %s; %s %s %s; resuming fuzzing"
         % (job, "COMPLETE" if verified else "STUCK", "hang" if hang else "bug", sig,
            hang_result if hang
+           else "benched (verified culprit, last call)" if verified and crash_ring
            else "benched (verified reproducer)" if verified
            else "exhausted (%s)" % kind if sig in s.get("exhausted_sigs", [])
            else "benched (UNVERIFIED lead)"))

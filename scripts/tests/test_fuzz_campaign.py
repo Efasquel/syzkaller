@@ -500,6 +500,63 @@ class TriageOutcomeTest(unittest.TestCase):
         self.assertEqual(self.s["status"], "halted")
         self.assertIn("password is required", self.s["halt_reason"])
 
+    # A CRASH_RING job (triage.py crash_ring): DONE benches only its last call.
+    CULPRIT = ("r0 = syz_IOServiceOpen$Foo(0x0)\n"
+               "syz_IOConnectCallMethod$Foo_1(r0)\n"
+               "syz_IOConnectCallMethod$Foo_5(r0)\n"
+               "syz_IOServiceClose(r0)\n")
+
+    def crash_ring_done(self, **st):
+        culprit = self.dir / "final_culprit.syz"
+        culprit.write_text(self.CULPRIT)
+        with mock.patch.object(fc, "STATE_DIR", self.dir / "state"):
+            qs = fc.load_qstate(str(self.cfg))
+            fc.qm.on_crash(qs, "SIG1", None)          # the sighting that started it
+            fc.save_qstate(str(self.cfg), qs)
+        self.advance(dict({"stage": "DONE", "crash_ring": True, "final_culprit": str(culprit),
+                           "bench_call": "syz_IOConnectCallMethod$Foo_5"}, **st),
+                     selectors=["syz_IOConnectCallMethod$Foo_1", "syz_IOConnectCallMethod$Foo_5"])
+        with mock.patch.object(fc, "STATE_DIR", self.dir / "state"):
+            return fc.load_qstate(str(self.cfg))["catalog"]["SIG1"]
+
+    def test_a_crash_ring_culprit_benches_only_its_last_call_as_verified(self):
+        rec = self.crash_ring_done()
+        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_5"])
+        self.assertEqual((rec["category"], rec["disposition"]), (fc.qm.HARD, fc.qm.DISABLED))
+        self.assertTrue(rec["leads"][-1]["verified"])
+        self.assertEqual(rec["culprit_selectors"], ["syz_IOConnectCallMethod$Foo_5"])
+        self.assertIn("SIG1", self.s["suppressed_sigs"])          # handled: not re-triaged
+        self.assertEqual(self.s.get("exhausted_sigs"), [])
+        self.assertEqual(self.s["phase"], "fuzzing")
+
+    def test_a_crash_ring_culprit_without_a_bench_call_benches_its_last_call(self):
+        self.crash_ring_done(bench_call=None)
+        self.assertEqual(self.disabled(), ["syz_IOConnectCallMethod$Foo_5"])
+
+    def test_a_crash_ring_unverified_culprit_is_exhausted_not_benched(self):
+        lead = self.dir / "crash_lead.syz"
+        lead.write_text(self.CULPRIT)
+        self.advance({"stage": "STUCK", "stuck_kind": "unverified", "crash_ring": True,
+                      "conn_culprit": str(lead)})
+        self.assertEqual(self.disabled(), [])
+        self.assertEqual(self.s["exhausted_sigs"], ["SIG1"])
+        self.assertEqual(self.s["exhausted_why"], {"SIG1": "unverified"})
+
+    def test_a_crash_ring_budget_is_exhausted_not_benched(self):
+        self.advance({"stage": "STUCK", "stuck_kind": "crash-budget", "crash_ring": True})
+        self.assertEqual(self.disabled(), [])
+        self.assertEqual(self.s["exhausted_why"], {"SIG1": "crash-budget"})
+
+    def test_a_crash_ring_job_has_room_for_its_reboot_budget(self):
+        self.s["triage_boots"] = fc.DEFAULTS["triage_max_boots"] + 5
+        self.advance({"stage": "CRASH_RING", "crash_ring": True, "hang_max_reboots": 30})
+        self.assertNotEqual(self.s["status"], "halted")
+        self.assertEqual(self.s["phase"], "triaging")
+        # A merge-pipeline job keeps the plain advance cap.
+        self.s["triage_boots"] = fc.DEFAULTS["triage_max_boots"] + 5
+        self.advance({"stage": "MINIMIZE_CONN"})
+        self.assertEqual(self.s["status"], "halted")
+
 
 class SecondBugTest(unittest.TestCase):
     """A different bug panicking the box during minimization: filed once as a
@@ -774,10 +831,17 @@ class ExhaustedRecurrenceTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
         self.cfg = write_cfg(self.dir, {"target": "darwin/arm64", "enable_syscalls": ["a"]})
-        ring = self.dir / "wd" / "ring_buffer"
+        self.ring = ring = self.dir / "wd" / "ring_buffer"
         ring.mkdir(parents=True)
-        (ring / "slot_0001.syz").write_text("id=9\nnewest()\n")
+        (ring / "slot_0001.syz").write_text(
+            "id=9\nsyz_IOConnectCallMethod$Foo_1(r0)\nsyz_IOConnectCallMethod$Foo_2(r0)\n")
         (ring / "slot_0002.syz").write_text("id=3\nolder()\n")
+        # The program executing at the panic: not the newest slot, which was
+        # queued behind it.
+        (ring / "slot_0003.syz").write_text(
+            "id=7\nr0 = syz_IOServiceOpen$Foo(0x0)\nsyz_IOConnectCallMethod$Foo_5(r0)\n"
+            "syz_IOConnectTrap0$Foo_6(r0, 0x6)\nsyz_IOServiceClose(r0)\n")
+        (ring / "executing").write_text("id=7\n")
         self.s = fc.init_state("camp")
         self.s.update({"current_config": str(self.cfg), "exhausted_sigs": ["SIG1"],
                        "exhausted_why": {"SIG1": "no-repro"}})
@@ -787,24 +851,36 @@ class ExhaustedRecurrenceTest(unittest.TestCase):
 
     def test_newest_ring_program_is_the_highest_id_without_its_header(self):
         out = fc.newest_ring_program(self.dir / "wd", self.dir / "lead.syz")
-        self.assertEqual(Path(out).read_text(), "newest()\n")
+        self.assertEqual(Path(out).read_text(),
+                         "syz_IOConnectCallMethod$Foo_1(r0)\nsyz_IOConnectCallMethod$Foo_2(r0)\n")
         self.assertIsNone(fc.newest_ring_program(self.dir / "nowhere", self.dir / "x.syz"))
 
-    def test_lead_is_benched_after_the_tolerate_budget(self):
-        seen = []
+    def recur(self, times=4):
         info = {"panics": [], "workdir": str(self.dir / "wd")}
         with mock.patch.object(fc, "STATE_DIR", self.dir / "state"), \
              mock.patch.object(fc, "route_bug_registry", lambda *a, **k: None), \
              mock.patch.object(fc, "latest_panic_signature", lambda s: "SIG1"), \
              mock.patch.object(fc, "culprit_sequence",
-                               lambda c: seen.append(Path(c).read_text()) or ["sel_A"]):
-            results = [fc.handle_crash(self.s, dict(fc.DEFAULTS), info) for _ in range(4)]
+                               lambda c: self.fail("every selector of %s was read" % c)):
+            results = [fc.handle_crash(self.s, dict(fc.DEFAULTS), info) for _ in range(times)]
             disabled = json.loads(self.cfg.read_text()).get("disable_syscalls", [])
             rec = fc.load_qstate(str(self.cfg))["catalog"]["SIG1"]
+        return results, disabled, rec
+
+    def test_lead_is_benched_after_the_tolerate_budget(self):
+        # Only the LAST method/trap call of the program executing at the panic,
+        # not every selector of it, nor of the newest slot.
+        results, disabled, rec = self.recur()
         self.assertEqual(results, [False] * 4)      # never re-triaged
-        self.assertEqual(seen, ["newest()\n"])      # benched once, on the 4th
-        self.assertEqual(disabled, ["sel_A"])
+        self.assertEqual(disabled, ["syz_IOConnectTrap0$Foo_6"])
+        self.assertEqual(len(rec["leads"]), 1)      # benched once, on the 4th
         self.assertFalse(rec["leads"][0]["verified"])
+        self.assertEqual(rec["leads"][0]["selectors"], ["syz_IOConnectTrap0$Foo_6"])
+
+    def test_without_the_executing_marker_the_newest_program_is_the_lead(self):
+        (self.ring / "executing").unlink()
+        _, disabled, _ = self.recur()
+        self.assertEqual(disabled, ["syz_IOConnectCallMethod$Foo_2"])
 
 
 class ClockTest(unittest.TestCase):
@@ -4525,7 +4601,16 @@ class HangTriageTest(unittest.TestCase):
         self.assertTrue(fc.begin_triage(self.s, self.d, "SIG1", ring=ring))
         self.assertIn("--target-sig", self.calls[0])
         self.assertNotIn("--target-hang", self.calls[0])
+        self.assertNotIn("--merge-pipeline", self.calls[0])     # CRASH_RING by default
         self.assertIs(self.s["triage_hang"], False)
+
+    def test_the_merge_pipeline_is_asked_for_only_by_the_campaign(self):
+        ring = self.dir / "workdir" / "ring_buffer"
+        self.d["triage"] = {"merge_pipeline": True}
+        self.assertTrue(fc.begin_triage(self.s, self.d, "SIG1", ring=ring))
+        self.assertIn("--merge-pipeline", self.calls[-1])
+        self.assertTrue(fc.begin_triage(self.s, self.d, "hang:x", ring=ring, hang=True))
+        self.assertNotIn("--merge-pipeline", self.calls[-1])    # never for a hang
 
     def fallback(self, why):
         self.assertFalse(self.hang(), why)
