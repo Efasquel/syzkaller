@@ -61,6 +61,39 @@
 // one-slot hang triage, or another ring, is never reused. Nothing is shared
 // between jobs here: carrying verified culprits across campaigns is the
 // campaign's known-hangs list (fuzz-campaign.py).
+//
+// Crash mode (-crash-ring) runs the same pipeline for a kernel PANIC, the ring
+// being the one the box went down with (id=H: the program executing at the
+// panic). It replaced merging the whole ring into one program and searching
+// its connections: on a real campaign that merged ten slots into 272 calls on
+// 79 connections, and 33k probes over 2h (every subset of 1 to 3 connections)
+// never once ran the full program, let alone reproduced. What changes:
+//
+//	positive   a probe that panics the box, recovered on the next boot as a
+//	           crash (the checkpoint's in-flight mask, eliminate.go), and, with
+//	           -target_sig/-confirm_cmd, only when the panic report matches the
+//	           target (gate.go). Each positive is a reboot, as for a hang.
+//	its slot   the process cannot see the panic, so before each program of a
+//	           probe is handed to the executor its slot is fsync'd into the
+//	           checkpoint (seqOnSend, ddState.AttemptingUnit) and recovered with
+//	           the crash (ddState.CrashedAt). Step 0 re-anchors on it, and a
+//	           culprit is cut after it, exactly as with HungAt.
+//	a hang     ANOTHER bug, not the target: recorded (hang.syz, OtherHangs),
+//	           the process exits for a reboot as any hang does (failHang), and
+//	           the next launch memoizes the mask as NOT reproducing (a hung
+//	           re-check fails verification), so the search moves on.
+//	step 2     the merged culprit slots are statically reduced first (static.go:
+//	           calls on unproduced or closed connections, double closes),
+//	           logged, before the merged program is probed.
+//	files      -state defaults to <ring>/ring_crash.json, Kind "ring-crash";
+//	           the stage checkpoints are crash_slot_state.json,
+//	           crash_merged_state.json and crash_xcall_state.json, marked
+//	           CrashRing (and not TargetHang) in their identity. A crash job and
+//	           a hang job never resume from each other's files, even in one dir.
+//
+// Steps 0-3, the result values and the call to bench (the culprit's LAST
+// method/trap call) are the same. -target_hang is not set: positives are
+// panics.
 
 package main
 
@@ -71,6 +104,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -87,9 +121,18 @@ var (
 		"slots) and verifies after a reboot. Implies -target_hang. Writes its answer to -state "+
 		"(default <ring>/ring_hang.json) and the culprit to -culprit. Honors -max_k, -prog_timeout, "+
 		"-confirm_cmd. See ringhang.go")
+	flagCrashRing = flag.Bool("crash-ring", false, "minimize a kernel PANIC over the ring buffer, the "+
+		"-hang-ring pipeline with a panic as the positive: the positional arg is a ring dir with slot_*.syz "+
+		"and the executing marker (id=H, the program running at the panic). Replays every slot <= H "+
+		"first (no crash -> result no-repro), searches the slots with the one the box went down in, "+
+		"statically reduces and probes the merged culprit slots, reduces method calls, and verifies "+
+		"after a reboot. A probe that hangs is another bug: it costs a reboot and is then recorded as "+
+		"not reproducing. Writes its answer to -state (default <ring>/ring_crash.json) and the culprit "+
+		"to -culprit. Honors -max_k, -prog_timeout, -target_sig, -confirm_cmd. Excludes -hang-ring and "+
+		"-target_hang. See ringhang.go")
 )
 
-// Results of a -hang-ring job.
+// Results of a -hang-ring or -crash-ring job.
 const (
 	ringNoRepro    = "no-repro"
 	ringVerified   = "verified"
@@ -99,8 +142,71 @@ const (
 	formatMultiSlot = "multi-slot"
 )
 
-// Stage checkpoint files, next to -state.
+// Stage checkpoint files, next to -state (-hang-ring's names; -crash-ring
+// prefixes them, see ringMode).
 var ringStageFiles = []string{"slot_state.json", "merged_state.json", "xcall_state.json"}
+
+// ringMode is what differs between the two ring pipelines on disk: the
+// top-level state's Kind, its default file name, and the prefix of every stage
+// file (checkpoints, stage culprits, merged.syz, the default culprit), so a hang
+// job and a crash job pointed at one directory never share a file.
+type ringMode struct {
+	crash  bool
+	kind   string
+	state  string
+	prefix string
+}
+
+var (
+	hangRingMode  = ringMode{kind: ringHangKind, state: "ring_hang.json"}
+	crashRingMode = ringMode{crash: true, kind: ringCrashKind, state: "ring_crash.json", prefix: "crash_"}
+)
+
+// stageFiles are the mode's stage checkpoints, in ringStageFiles' order.
+func (m ringMode) stageFiles() []string {
+	out := make([]string, len(ringStageFiles))
+	for i, name := range ringStageFiles {
+		out[i] = m.prefix + name
+	}
+	return out
+}
+
+// noteOtherHang records that a -crash-ring probe of key hung in unit: another
+// bug. failHang, called next, saves its program and exits for the reboot.
+func (s *ddState) noteOtherHang(key string, unit int, verifying bool) {
+	s.OtherHangs = append(s.OtherHangs, otherHang{Mask: key, At: gateNow(), Unit: unit, Verifying: verifying})
+	log.Logf(0, "In a crash search a hang is ANOTHER bug: after the reboot, subset %s counts as "+
+		"not reproducing the crash and the search moves on.", key)
+}
+
+// recoverRingHang resolves, on the first launch after the reboot, a -crash-ring
+// probe that hung (the Hanging mask): memoized as NOT reproducing, so the search
+// goes past it instead of hanging on it again -- or, when it was the culprit's
+// re-check (OtherHangs says), verification fails, once.
+func (s *ddState) recoverRingHang(key string, nUnits int) {
+	if !validMask(key, nUnits) {
+		return
+	}
+	verifying := false
+	for _, h := range s.OtherHangs {
+		if h.Mask == key {
+			verifying = h.Verifying // the latest record for the mask
+		}
+	}
+	if verifying {
+		if !slices.Contains(s.VerifyFailed, key) {
+			s.VerifyFailed = append(s.VerifyFailed, key)
+		}
+		log.Logf(0, "crash ring: the re-check of %s hung instead of crashing -- another bug; "+
+			"verification failed", key)
+		return
+	}
+	if _, ok := s.Memo[key]; !ok {
+		s.Memo[key] = false
+		log.Logf(0, "crash ring: %s hung on the boot before -- another bug, not the crash; recorded "+
+			"as not reproducing it", key)
+	}
+}
 
 type ringSlot struct {
 	ID    int    `json:"id"`
@@ -109,13 +215,16 @@ type ringSlot struct {
 	Calls int    `json:"calls"`
 }
 
-// ringHangState is -hang-ring's top-level state (-state). The per-stage
-// searches keep their own ddState checkpoints next to it (ringStageFiles).
+// ringHangState is -hang-ring's top-level state (-state), and -crash-ring's
+// (Kind ring-crash). The per-stage searches keep their own ddState
+// checkpoints next to it (ringMode.stageFiles).
 type ringHangState struct {
-	Kind     string     `json:"kind"`
-	RingHash string     `json:"ring_hash"`
-	HangID   int        `json:"hang_id"`
-	Slots    []ringSlot `json:"slots"`
+	Kind     string `json:"kind"`
+	RingHash string `json:"ring_hash"`
+	// HangID is H: the id of the program executing when the box hung, or, for
+	// -crash-ring, went down.
+	HangID int        `json:"hang_id"`
+	Slots  []ringSlot `json:"slots"`
 	// Skipped are slots <= H that cannot run (over maxExecCalls) and are left out.
 	Skipped []string `json:"skipped,omitempty"`
 	// Step is the stage in progress: slots, merged, xcall, verify-slots, done.
@@ -128,7 +237,8 @@ type ringHangState struct {
 	Format  string `json:"format,omitempty"`
 	Via     string `json:"via,omitempty"` // merged | xcall | slots
 	// VerifiedAt / VerifiedBoot: when, and on which boot, the culprit hung on
-	// its own (step 3). Set for result "verified".
+	// its own (step 3). Set for result "verified". -crash-ring sets only
+	// VerifiedAt (when the re-check that panicked started).
 	VerifiedAt   float64 `json:"verified_at,omitempty"`
 	VerifiedBoot float64 `json:"verified_boot,omitempty"`
 	// Calls is the culprit's call-name sequence, in order across its programs;
@@ -173,10 +283,14 @@ func benchCall(items []seqItem) (name string, async, after []string) {
 	return name, async, after
 }
 
-const ringHangKind = "ring-hang"
+const (
+	ringHangKind  = "ring-hang"
+	ringCrashKind = "ring-crash"
+)
 
-// loadHangRing reads the ring and keeps the slots that ran up to the hang: ids
-// <= H, H from the executing marker (the newest slot when there is none).
+// loadHangRing reads the ring and keeps the slots that ran up to the hang (or
+// the crash): ids <= H, H from the executing marker (the newest slot when there
+// is none).
 func loadHangRing(target *prog.Target, dir string) ([]slotEntry, int, []string, error) {
 	entries, err := loadRingBuffer(target, dir)
 	if err != nil {
@@ -188,8 +302,8 @@ func loadHangRing(target *prog.Target, dir string) ([]slotEntry, int, []string, 
 	hid, ok := readExecutingID(dir)
 	if !ok {
 		hid = entries[len(entries)-1].id
-		log.Logf(0, "No executing marker in %s: taking the newest slot (id=%d) as the one that hung.",
-			dir, hid)
+		log.Logf(0, "No executing marker in %s: taking the newest slot (id=%d) as the one that %s.",
+			dir, hid, reproPast())
 	}
 	var kept []slotEntry
 	var skipped []string
@@ -206,7 +320,11 @@ func loadHangRing(target *prog.Target, dir string) ([]slotEntry, int, []string, 
 		kept = append(kept, e)
 	}
 	if !found {
-		return nil, 0, nil, fmt.Errorf("the hung program (id=%d) is not in %s (overwritten?)", hid, dir)
+		what := "the hung program"
+		if !*flagTargetHang {
+			what = "the program executing at the crash"
+		}
+		return nil, 0, nil, fmt.Errorf("%s (id=%d) is not in %s (overwritten?)", what, hid, dir)
 	}
 	if len(kept) > 64 {
 		kept = kept[len(kept)-64:] // a mask is 64 bits; a ring is 10 slots in practice
@@ -237,9 +355,11 @@ func slotHashes(entries []slotEntry) []string {
 
 func slotLabel(e slotEntry) string { return fmt.Sprintf("id=%d %s", e.id, e.slot) }
 
-func loadRingHangState(path string, entries []slotEntry, hid int, skipped []string) *ringHangState {
+// loadRingHangState reads the top-level state of mode m. One of the other mode
+// (a hang job's answer read by a crash job, or the reverse) is another job's.
+func loadRingHangState(path string, m ringMode, entries []slotEntry, hid int, skipped []string) *ringHangState {
 	hash := ringHash(entries)
-	fresh := &ringHangState{Kind: ringHangKind, RingHash: hash, HangID: hid, Skipped: skipped}
+	fresh := &ringHangState{Kind: m.kind, RingHash: hash, HangID: hid, Skipped: skipped}
 	hashes := slotHashes(entries)
 	for i, e := range entries {
 		fresh.Slots = append(fresh.Slots, ringSlot{ID: e.id, Slot: e.slot, Hash: hashes[i],
@@ -250,8 +370,12 @@ func loadRingHangState(path string, entries []slotEntry, hid int, skipped []stri
 		return fresh
 	}
 	var s ringHangState
-	if err := json.Unmarshal(data, &s); err != nil || s.Kind != ringHangKind || s.RingHash != hash {
-		log.Logf(0, "%s is for another ring (or not a -hang-ring state): starting fresh", path)
+	if err := json.Unmarshal(data, &s); err != nil || s.Kind != m.kind || s.RingHash != hash {
+		flagName := "-hang-ring"
+		if m.crash {
+			flagName = "-crash-ring"
+		}
+		log.Logf(0, "%s is for another ring (or not a %s state): starting fresh", path, flagName)
 		return fresh
 	}
 	return &s
@@ -282,7 +406,7 @@ func slotReduction(target *prog.Target, entries []slotEntry, ringHash string) re
 		describe: func(i int) string {
 			s := fmt.Sprintf("%s (%d calls)", slotLabel(entries[i]), len(entries[i].prog.Calls))
 			if i == n-1 {
-				s += " <- executing when the box hung"
+				s += " <- executing when the box " + reproPast()
 			}
 			return s
 		},
@@ -293,36 +417,40 @@ func slotReduction(target *prog.Target, entries []slotEntry, ringHash string) re
 	}
 }
 
-// slotSearch is steps 0 and 1 (see the top of the file).
+// slotSearch is steps 0 and 1 (see the top of the file). The slot a positive
+// stopped in is HungAt's (-hang-ring) or CrashedAt's (-crash-ring).
 func slotSearch(n int) func(pred func(uint64) bool, st *ddState) uint64 {
 	return func(pred func(uint64) bool, st *ddState) uint64 {
 		full := fullMask(n)
-		log.Logf(0, "Step 0: the whole ring up to the hang (%s) as one probe.", plural(n, "slot"))
+		log.Logf(0, "Step 0: the whole ring up to the %s (%s) as one probe.", reproNoun(), plural(n, "slot"))
 		if !pred(full) {
 			return 0
 		}
 		anchor := n - 1
-		if j, ok := st.HungAt[maskKey(full)]; ok && j >= 0 && j < n {
+		if j, ok := st.stoppedAt(maskKey(full)); ok && j >= 0 && j < n {
 			anchor = j
 		}
 		if anchor != n-1 {
-			log.Logf(0, "The ring hung at slot %d, not at the slot that was executing during fuzzing "+
-				"(%d): the slots after it never ran. Anchoring the search on slot %d.", anchor, n-1, anchor)
+			log.Logf(0, "The ring %s at slot %d, not at the slot that was executing during fuzzing "+
+				"(%d): the slots after it never ran. Anchoring the search on slot %d.",
+				reproPast(), anchor, n-1, anchor)
 		}
 		a := uint64(1) << uint(anchor)
-		log.Logf(0, "Step 1: which earlier slots slot %d needs to hang (it is in every probe).", anchor)
+		log.Logf(0, "Step 1: which earlier slots slot %d needs to %s (it is in every probe).",
+			anchor, reproNoun())
 		found := a
 		if !pred(a) {
 			found = a | searchCulprit(anchor, *flagMaxK, func(m uint64) bool { return pred(m | a) })
 		}
-		return truncateAtHang(found, st)
+		return truncateAtStop(found, st)
 	}
 }
 
-// truncateAtHang drops the slots after the one a positive probe hung in: they
-// never ran, so they are not part of what hangs.
-func truncateAtHang(mask uint64, st *ddState) uint64 {
-	j, ok := st.HungAt[maskKey(mask)]
+// truncateAtStop drops the slots after the one a positive probe hung or
+// crashed in (ddState.stoppedAt): they never ran, so they are not part of what
+// reproduces.
+func truncateAtStop(mask uint64, st *ddState) uint64 {
+	j, ok := st.stoppedAt(maskKey(mask))
 	if !ok || j < 0 || j >= 63 {
 		return mask
 	}
@@ -332,11 +460,12 @@ func truncateAtHang(mask uint64, st *ddState) uint64 {
 	return mask
 }
 
-// fullKnown is the search of a stage whose full set is already known to hang
-// (it ran, as the very same probe, in an earlier stage of this job).
+// fullKnown is the search of a stage whose full set is already known to
+// reproduce (it ran, as the very same probe, in an earlier stage of this job).
 func fullKnown(n int) func(pred func(uint64) bool, st *ddState) uint64 {
 	return func(pred func(uint64) bool, _ *ddState) uint64 {
-		log.Logf(0, "The full set ran, as this very probe, in the slot search and hung: not re-run.")
+		log.Logf(0, "The full set ran, as this very probe, in the slot search and %s: not re-run.",
+			reproPast())
 		return searchCulprit(n, *flagMaxK, pred)
 	}
 }
@@ -423,24 +552,45 @@ func mergedReduction(merged *prog.Prog, ringHash string) (reduction, error) {
 	return red, nil
 }
 
+// runHangRing is -hang-ring: the ring pipeline with a hang as the positive.
 func runHangRing(target *prog.Target, dir string) error {
 	*flagTargetHang = true
+	return runRing(target, dir, hangRingMode)
+}
+
+// runCrashRing is -crash-ring: the ring pipeline with a panic as the positive
+// (see the top of the file). The checkpoints are marked CrashRing from the
+// flag, so it is set here as -hang-ring sets -target_hang.
+func runCrashRing(target *prog.Target, dir string) error {
+	if *flagTargetHang {
+		return fmt.Errorf("-crash-ring minimizes a panic; it excludes -target_hang")
+	}
+	*flagCrashRing = true
+	return runRing(target, dir, crashRingMode)
+}
+
+func runRing(target *prog.Target, dir string, m ringMode) error {
 	entries, hid, skipped, err := loadHangRing(target, dir)
 	if err != nil {
 		return err
 	}
 	statePath := *flagState
 	if statePath == "" {
-		statePath = filepath.Join(dir, "ring_hang.json")
+		statePath = filepath.Join(dir, m.state)
 	}
 	jdir := filepath.Dir(statePath)
 	culpritPath := *flagCulprit
 	if culpritPath == "" {
-		culpritPath = filepath.Join(jdir, "culprit.syz")
+		culpritPath = filepath.Join(jdir, m.prefix+"culprit.syz")
 	}
-	rh := loadRingHangState(statePath, entries, hid, skipped)
-	log.Logf(0, "Ring hang: %s up to the hung program id=%d (state %s).", plural(len(entries), "slot"),
-		hid, statePath)
+	rh := loadRingHangState(statePath, m, entries, hid, skipped)
+	if m.crash {
+		log.Logf(0, "Ring crash: %s up to the program executing at the panic, id=%d (state %s).",
+			plural(len(entries), "slot"), hid, statePath)
+	} else {
+		log.Logf(0, "Ring hang: %s up to the hung program id=%d (state %s).", plural(len(entries), "slot"),
+			hid, statePath)
+	}
 	for _, s := range skipped {
 		log.Logf(0, "  %s is over the executor's %d-call limit and cannot run; left out.", s, maxExecCalls)
 	}
@@ -449,7 +599,7 @@ func runHangRing(target *prog.Target, dir string) error {
 		return nil
 	}
 	// A hang from this boot, in any stage, still holds the device.
-	for _, name := range ringStageFiles {
+	for _, name := range m.stageFiles() {
 		if s := readDdState(filepath.Join(jdir, name)); s != nil && s.Hanging != "" && !rebootedSince(s.HangingAt) {
 			failf("%s: subset %s hung on this boot and the box has not rebooted since; the "+
 				"coverage device is still held. Reboot, then relaunch.", name, s.Hanging)
@@ -458,7 +608,7 @@ func runHangRing(target *prog.Target, dir string) error {
 
 	stage := func(name string) (string, string) {
 		base := strings.TrimSuffix(name, "_state.json")
-		return filepath.Join(jdir, name), filepath.Join(jdir, base+"_culprit.syz")
+		return filepath.Join(jdir, m.prefix+name), filepath.Join(jdir, m.prefix+base+"_culprit.syz")
 	}
 	// Steps 0 and 1.
 	if rh.Step == "" {
@@ -484,15 +634,19 @@ func runHangRing(target *prog.Target, dir string) error {
 	}
 	log.Logf(0, "Slot culprit: %s %v.", plural(len(sel), "slot"), rh.SlotCulprit)
 
-	// Step 2a: one merged program, when it fits and still hangs.
+	// Step 2a: one merged program, when it fits and still reproduces. A crash
+	// job drops its contract-inert calls first: fewer calls to probe and reduce.
 	merged := concatItems(target, slotRed.probeItems(res.minimal))
+	if m.crash {
+		merged = staticReduceMerged(merged)
+	}
 	if len(merged.Calls) > maxExecCalls {
 		log.Logf(0, "Merged, the culprit slots are %d calls, over the executor's %d: reducing across "+
 			"slots instead.", len(merged.Calls), maxExecCalls)
 	} else if red, err := mergedReduction(merged, rh.RingHash); err != nil {
 		log.Logf(0, "Merged culprit: %v; reducing across slots instead.", err)
 	} else {
-		if err := atomicWriteFile(filepath.Join(jdir, "merged.syz"), merged.Serialize()); err != nil {
+		if err := atomicWriteFile(filepath.Join(jdir, m.prefix+"merged.syz"), merged.Serialize()); err != nil {
 			return err
 		}
 		rh.Step = "merged"
@@ -505,8 +659,8 @@ func runHangRing(target *prog.Target, dir string) error {
 		if !mres.noRepro {
 			return finishRing(statePath, culpritPath, rh, red, mres, "merged", entries)
 		}
-		log.Logf(0, "The merged program does NOT hang: merging keeps connections alive across what "+
-			"were program boundaries. Reducing method calls across the slots instead.")
+		log.Logf(0, "The merged program does NOT %s: merging keeps connections alive across what "+
+			"were program boundaries. Reducing method calls across the slots instead.", reproNoun())
 	}
 
 	// Step 2b: method calls across slots, slot boundaries kept.
@@ -514,7 +668,7 @@ func runHangRing(target *prog.Target, dir string) error {
 		log.Logf(0, "Cross-slot call reduction: %v.", err)
 	} else {
 		// Its full set runs exactly the slot culprit's programs. When step 1 saw
-		// that very probe hang, it is not run (and rebooted for) again.
+		// that very probe reproduce, it is not run (and rebooted for) again.
 		full := probeKey(itemProgs(red.probeItems(fullMask(red.n))))
 		if st := readDdState(slotState); st != nil && st.Memo[maskKey(res.minimal)] &&
 			full == probeKey(itemProgs(slotRed.probeItems(res.minimal))) {
@@ -531,8 +685,8 @@ func runHangRing(target *prog.Target, dir string) error {
 			return finishRing(statePath, culpritPath, rh, red, xres, "xcall", entries)
 		}
 		// The slot culprit, run again as the first stage of its own, did not
-		// hang: it hung once, during the search. A lead, not a proof.
-		log.Logf(0, "The slot culprit did not hang again on its own.")
+		// reproduce: it did once, during the search. A lead, not a proof.
+		log.Logf(0, "The slot culprit did not %s again on its own.", reproNoun())
 		rh.Result, rh.Via, rh.Step = ringUnverified, "slots", "done"
 		return writeRingCulprit(statePath, culpritPath, rh, slotRed, res.minimal, entries)
 	}
@@ -546,6 +700,23 @@ func runHangRing(target *prog.Target, dir string) error {
 		return err
 	}
 	return finishRing(statePath, culpritPath, rh, slotRed, vres, "slots", entries)
+}
+
+// staticReduceMerged is step 2's static pass for -crash-ring: the merged
+// culprit slots without the calls inert by the IOKit/MIG contract (static.go),
+// each logged. Inert calls cannot change whether the program panics, so this
+// is not a probe; it shrinks the program that is probed and the set of calls
+// the reduction has to rule out, one clean probe each.
+func staticReduceMerged(merged *prog.Prog) *prog.Prog {
+	reduced, removals := staticReduce(merged)
+	for _, r := range removals {
+		log.Logf(0, "  static-reduce: DROP merged call #%d %s -- %s", r.index, r.call, r.reason)
+	}
+	if len(removals) > 0 {
+		log.Logf(0, "Static reduction removed %d of the merged program's %d calls.",
+			len(removals), len(merged.Calls))
+	}
+	return reduced
 }
 
 func itemProgs(items []seqItem) []*prog.Prog {
@@ -608,6 +779,10 @@ func writeRingCulprit(statePath, culpritPath string, rh *ringHangState, red redu
 
 func logRingResult(rh *ringHangState) {
 	log.Logf(0, "")
+	if rh.Kind == ringCrashKind {
+		logRingCrashResult(rh)
+		return
+	}
 	switch rh.Result {
 	case ringNoRepro:
 		log.Logf(0, "Ring hang: NO REPRO -- the ring up to the hung program, replayed as fuzzed, did not hang.")
@@ -621,5 +796,23 @@ func logRingResult(rh *ringHangState) {
 	case ringUnverified:
 		log.Logf(0, "Ring hang: culprit NOT verified -- it hung during the search but not again on "+
 			"its own (%s, via %s): %s", rh.Format, rh.Via, rh.Culprit)
+	}
+}
+
+func logRingCrashResult(rh *ringHangState) {
+	switch rh.Result {
+	case ringNoRepro:
+		log.Logf(0, "Ring crash: NO REPRO -- the ring up to the program executing at the panic, "+
+			"replayed as fuzzed, did not crash.")
+	case ringVerified:
+		log.Logf(0, "Ring crash: VERIFIED culprit (%s, via %s): %s", rh.Format, rh.Via, rh.Culprit)
+		log.Logf(0, "  bench: %s (its last call)", rh.BenchCall)
+		if len(rh.AsyncCalls) > 0 {
+			log.Logf(0, "  WARNING: async call(s) %v: the last call need not be the one that panics",
+				rh.AsyncCalls)
+		}
+	case ringUnverified:
+		log.Logf(0, "Ring crash: culprit NOT verified -- it crashed during the search but not again "+
+			"on its own (%s, via %s): %s", rh.Format, rh.Via, rh.Culprit)
 	}
 }

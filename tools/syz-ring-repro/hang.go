@@ -146,3 +146,11 @@ func reproNoun() string {
 	}
 	return "crash"
 }
+
+// reproPast is reproNoun's past tense: "hung", or "crashed".
+func reproPast() string {
+	if *flagTargetHang {
+		return "hung"
+	}
+	return "crashed"
+}

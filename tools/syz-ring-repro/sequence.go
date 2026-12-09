@@ -65,6 +65,45 @@ type seqResult struct {
 // tests can substitute a fake executor.
 var execSequence = runSequenceLocal
 
+// seqOnSend, when set, is called with a program's index (into the probe's
+// list) synchronously BEFORE that program is handed to the executor. It is how
+// -crash-ring learns which slot was running when the box went down: a panic
+// kills this process mid-probe, so the slot has to be on disk (fsync'd) before
+// its program can run (ddState.AttemptingUnit). Set per probe (execProbe) and
+// guarded by seqOnSendMu, which is held through the call: clearing the hook
+// waits for one in progress, so it never runs after its probe returned.
+var (
+	seqOnSendMu sync.Mutex
+	seqOnSend   func(idx int)
+)
+
+// notifySend runs the seqOnSend hook, if any, for program idx. seqSource.Next
+// calls it; a fake executor in a test calls it before "running" a program.
+func notifySend(idx int) {
+	seqOnSendMu.Lock()
+	defer seqOnSendMu.Unlock()
+	if seqOnSend != nil {
+		seqOnSend(idx)
+	}
+}
+
+func setSeqOnSend(fn func(idx int)) {
+	seqOnSendMu.Lock()
+	seqOnSend = fn
+	seqOnSendMu.Unlock()
+}
+
+// execProbe is execSequence with onSend (nil: none) as the seqOnSend hook for
+// the duration of the probe.
+func execProbe(target *prog.Target, progs []*prog.Prog, onSend func(idx int)) (seqResult, error) {
+	if onSend == nil {
+		return execSequence(target, progs)
+	}
+	setSeqOnSend(onSend)
+	defer setSeqOnSend(nil)
+	return execSequence(target, progs)
+}
+
 // failf ends the process with a message: tool.Failf, or in tests a panic the
 // test recovers to simulate the exit (and the reboot that follows a hang).
 var failf = tool.Failf
@@ -235,6 +274,8 @@ func (s *seqSource) Next() *queue.Request {
 	idx := s.next
 	s.next++
 	s.waiting = true
+	// Before the program leaves: what is recorded here survives a panic in it.
+	notifySend(idx)
 	req := &queue.Request{Prog: s.progs[idx]}
 	req.OnDone(func(_ *queue.Request, res *queue.Result) bool {
 		ev := seqEvent{kind: evDone, idx: idx, status: queue.Crashed}
