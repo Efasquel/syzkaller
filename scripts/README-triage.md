@@ -16,16 +16,72 @@ The tools:
 
 | tool | role |
 |---|---|
-| `bin/darwin_arm64/syz-ring-repro` | merge + minimize a ring buffer to `culprit.syz` |
+| `bin/darwin_arm64/syz-ring-repro` | minimize a ring buffer to `culprit.syz` (`-crash-ring`, `-hang-ring`; or merge + `-minimize-*`) |
 | `bin/darwin_arm64/syz-ring-repro -emit-json` | translate a `culprit.syz` into a `syscalls.json` list of names to disable |
 | `scripts/crash_fingerprint.py` | fingerprint a panic report; dedup across reboots |
-| `scripts/triage.py` | orchestrate merge → minimize → done, capturing panics |
+| `scripts/triage.py` | orchestrate the minimization across reboots (`CRASH_RING` by default), capturing panics |
 | `scripts/fuzz-campaign.py exclude` | bench the culprit's syscall(s) in the crashed config |
 | `scripts/fuzz-campaign.py include` | rotate benched syscalls back into the config (inverse of exclude) |
 
 ---
 
 ## The pipeline
+
+A crash job runs one device stage, `CRASH_RING`: the ring pipeline described
+under [Minimizing a hang](#minimizing-a-hang---target-hang) (steps 0-3 and the
+prune), with a **panic** as the positive instead of a hang.
+
+### Minimizing a crash (`CRASH_RING`, the default)
+
+`triage.py new` without `--target-hang` or `--merge-pipeline` makes a crash job
+whose one stage runs `syz-ring-repro -crash-ring <ring>` once per boot
+(`tools/syz-ring-repro/ringhang.go`). It replaced the merge pipeline below for
+crashes: on a real campaign that merged a 10-slot ring into one 272-call program
+on 79 connections, and 33k probes over two hours (every subset of 1 to 3
+connections) never once ran the full program, and never reproduced. What is
+specific to a crash:
+
+- The job works on a **copy of the ring** taken into the job dir at `new`
+  (`<job>/ring_buffer/`, with the `executing` marker; `ring_source` records the
+  original): the campaign hands it the session's live ring, which fuzzing
+  overwrites as soon as it resumes. Only slots up to the program executing at the
+  panic (`executing`, id=H) are used.
+- A probe is **positive** when it panics the box, recovered on the next boot
+  from the checkpoint, and, with `-target_sig`/`-confirm_cmd` (passed as for every
+  crash job, see [Crash gating](#crash-gating-dont-minimize-toward-the-wrong-bug)),
+  only when the panic report matches the target. Each positive is a reboot.
+- The process cannot see which slot the panic hit, so before each program of a
+  probe is handed to the executor its slot is fsync'd into the checkpoint
+  (`attempting_unit`) and recovered with the crash (`crashed_at`). Step 0
+  re-anchors on that slot when it is earlier than H, and a culprit is cut after
+  it, exactly as with the slot a hang hit.
+- Step 2 statically reduces the merged culprit slots (calls on unproduced or
+  closed connections, double closes, as `-merge -static`; each drop logged) before
+  the merged program is probed.
+- A probe that **hangs** is another bug: `hang.syz` is saved, the stack captured
+  and the box rebooted, which costs one reboot of the budget; the next launch
+  records the subset as not reproducing (`other_hangs` in the stage checkpoint),
+  so the search moves on. A hang never ends the job (no `MAX_HANGS`). A
+  verification that hangs fails the verification.
+- The job is bounded like a hang job, by `hang_max_reboots` (default
+  `HANG_MAX_REBOOTS` = 30, `new --hang-max-reboots`), counting every reboot:
+  panics, the verification, hangs. Past it the job ends `STUCK` `crash-budget`.
+
+The answer is `ring_crash.json` (Kind `ring-crash`, the same fields as
+`ring_hang.json` below): `no-repro` ends the job `STUCK` `no-repro`; `verified`
+ends it `DONE` with `final_culprit.syz` and `bench_call`, the culprit's last
+method/trap call, which is all the campaign benches; `unverified` ends it
+`STUCK` `unverified` with the culprit kept as `crash_lead.syz`. The stage
+checkpoints are `crash_slot_state.json`, `crash_merged_state.json` and
+`crash_xcall_state.json` (merged program `crash_merged.syz`), marked
+`crash_ring`: a crash job and a hang job never resume from each other's files,
+even in one directory.
+
+### The merge pipeline (`new --merge-pipeline`)
+
+The old crash path, kept behind an option at job creation (stored in the job as
+`merge_pipeline`; the campaign passes it when its `triage` block has
+`"merge_pipeline": true`). Crash jobs created before `CRASH_RING` keep it too.
 
 ```
 ring_buffer/            (N crashing programs from the fuzzer)
@@ -114,7 +170,7 @@ executor while fuzzing (see `README.md`). A `--target-hang` job created before
 `HANG_RING` existed keeps the old path (the merged one-program stages with
 `-target_hang`).
 
-Each `-minimize-*` stage tests subsets on the device. A subset that reproduces
+In the merge pipeline, each `-minimize-*` stage tests subsets on the device. A subset that reproduces
 **panics the box and reboots it**, killing the driver; the stage checkpoints to
 `conn_state.json` / `call_state.json` first, so on the next boot it resumes
 exactly where it left off. The minimal culprit is re-run **alone on a fresh
@@ -136,8 +192,10 @@ scripts/triage.py new mybug \
     #   --from -1 --to 0           (ring range: oldest..newest)
 ```
 
-This creates `triage/mybug/` for artifacts and `triage/.state/mybug.json` for
-state. Nothing runs on the device yet.
+This creates `triage/mybug/` for artifacts (with its copy of the ring,
+`triage/mybug/ring_buffer/`) and `triage/.state/mybug.json` for state. The job
+runs `CRASH_RING`; add `--merge-pipeline` for the old merge → minimize path.
+Nothing runs on the device yet.
 
 ### 2. Run it
 
@@ -164,7 +222,7 @@ scripts/triage.py list              # all jobs
 ```
 
 When the job reaches **DONE**, the minimal reproducer is at
-`triage/mybug/culprit.syz` and every distinct panic seen is in
+`triage/mybug/final_culprit.syz` (the merge pipeline's: `culprit.syz`) and every distinct panic seen is in
 `triage/mybug/signatures.json` (reports archived under `triage/mybug/reports/`).
 
 ### What it captures at every crash
@@ -295,7 +353,8 @@ fuzzing ──crash──▶ fingerprint the panic
                      │ already-benched signature → resume fuzzing (same config)
                      │ new signature ▼
                   triaging ─── drive triage.py across reboots ──▶ culprit.syz
-                     │  bench it: -emit-json → exclude (disable_syscalls)
+                     │  bench it: CRASH_RING → its last call (bench_call), verified;
+                     │            merge pipeline → -emit-json → exclude
                      │  record the signature so it is never re-triaged
                      ▼
                   resume fuzzing
@@ -305,7 +364,16 @@ On a new bug the campaign pauses fuzzing, stands up a triage job from the
 session's ring buffer, and on each boot advances it (`triage.py run
 --reboot-on-hang`) until DONE or STUCK; then it benches what the outcome allows
 in the crashed config and resumes (see "When triage gets STUCK" in
-`fuzz-run-setup.md` for each kind). If the budget runs out meanwhile, the job is
+`fuzz-run-setup.md` for each kind). A `CRASH_RING` job that ends `DONE` benches
+only its culprit's LAST method/trap call (`bench_call`), as a VERIFIED single
+selector under the signature, the way a verified hang is benched: in a 1-minimal
+culprit run in order, every call after the one that panics would have been
+removed, and the calls before it set up state and carry the coverage. Its
+`unverified`, `no-repro` and `crash-budget` endings bench nothing and mark the
+signature *exhausted*: after `tolerate_budget` (4) recurrences, the last
+method/trap call of the program executing at the panic (the ring's `executing`
+marker; the newest slot without one) is benched as an UNVERIFIED lead. Only a
+merge-pipeline job benches every selector of its culprit via `-emit-json`. If the budget runs out meanwhile, the job is
 finished before the campaign moves on. If triage can't finish within
 `triage_max_boots` advances, or a hang needs a reboot the box cannot do itself,
 the campaign halts with a reason for a human to look. `status` shows the phase:
@@ -363,7 +431,10 @@ Under `triage/<name>/`:
 
 | file | what |
 |---|---|
-| `merged.syz` | ring buffer merged + statically reduced |
+| `ring_buffer/` | `CRASH_RING`: the job's copy of the ring, with the `executing` marker |
+| `ring_crash.json` / `crash_slot_state.json` / `crash_merged_state.json` / `crash_xcall_state.json` / `crash_merged.syz` | `CRASH_RING`: the answer and step, the three stage checkpoints, the merged (statically reduced) culprit slots |
+| `final_culprit.syz` / `crash_lead.syz` | `CRASH_RING`: the verified culprit / the unverified one |
+| `merged.syz` | merge pipeline: ring buffer merged + statically reduced |
 | `conn_state.json` / `call_state.json` | per-stage crash-safe checkpoints (bitmasks) |
 | `culprit.syz` | the minimal, verified reproducer |
 | `conn_culprit.syz` / `final_culprit.syz` | each stage's result, kept under its own name |

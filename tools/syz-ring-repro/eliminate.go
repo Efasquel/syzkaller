@@ -34,8 +34,9 @@ import (
 // its own program, in one executor session (sequence.go).
 type seqItem struct {
 	// unit is what a hang in this program is attributed to, recorded in
-	// ddState.HungAt: the ring slot index for the ring stages (ringhang.go), 0
-	// for a one-program probe.
+	// ddState.HungAt (or, for a panic under -crash-ring, ddState.CrashedAt): the
+	// ring slot index for the ring stages (ringhang.go), 0 for a one-program
+	// probe.
 	unit int
 	// name labels the program in logs and multi-slot files, e.g.
 	// "id=12 slot_0003.syz"; empty for a one-program probe.
@@ -112,8 +113,9 @@ func readProg(target *prog.Target, progFile string) (*prog.Prog, error) {
 const (
 	kindConnection = "connection"
 	kindCall       = "call"
-	// The ring-hang stages (ringhang.go): units are ring slots, or method calls
-	// across several slots that still run as separate programs.
+	// The ring stages (ringhang.go, -hang-ring and -crash-ring): units are ring
+	// slots, or method calls across several slots that still run as separate
+	// programs.
 	kindSlot  = "slot"
 	kindXCall = "xcall"
 )
@@ -217,6 +219,10 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 				"coverage device is still held. Reboot, then relaunch.", key)
 		}
 	}
+	if state.CrashRing {
+		log.Logf(0, "Crash ring: a subset that does not return within %ds is ANOTHER bug; it costs "+
+			"a reboot and is then recorded as not reproducing the crash.", *flagProgTimeout)
+	}
 	saveOtherCrashes(state, statePath, culpritPath, red)
 	// culprit.syz is only written when the search completes. Any file left from an
 	// earlier run describes a different (or abandoned) reduction, and a stale one
@@ -277,12 +283,27 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 		// next boot, where it is recovered as a crash.
 		state.Attempting = key
 		state.AttemptingAt = gateNow()
+		state.AttemptingUnit = nil
 		save()
 		log.Logf(0, "Testing %s %v — %s ...", plural(popcount(mask), red.label), setBits(mask), what)
-		res, err := execSequence(target, progs)
+		// A crash-ring probe also records, before each of its programs is sent,
+		// which one is running: the panic says nothing about it, and the slots
+		// after it never ran (ddState.CrashedAt).
+		var onSend func(int)
+		if state.CrashRing {
+			onSend = func(idx int) {
+				if idx >= 0 && idx < len(items) {
+					unit := items[idx].unit
+					state.AttemptingUnit = &unit
+					save()
+				}
+			}
+		}
+		res, err := execProbe(target, progs, onSend)
 		if err != nil {
 			// A hang is not an executor error and must not be counted as one.
-			// Hunting a hang, it is the answer (hang.go); otherwise an obstacle.
+			// Hunting a hang, it is the answer (hang.go); otherwise an obstacle,
+			// and in a crash-ring search another bug (OtherHangs).
 			if errors.Is(err, errProgHang) {
 				hung := 0
 				if res.Hung >= 0 && res.Hung < len(items) {
@@ -292,6 +313,9 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 				if *flagTargetHang {
 					state.setHungAt(key, items[hung].unit)
 					hangReproduced(state, statePath, culpritPath, key, data, false)
+				}
+				if state.CrashRing {
+					state.noteOtherHang(key, items[hung].unit, false)
 				}
 				failHang(state, statePath, culpritPath, key, data)
 			}
@@ -308,14 +332,14 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 			}
 			// Leave the memo untouched: a subset we never managed to run must be
 			// re-probed on a later boot, not replayed as a verdict we never measured.
-			state.Attempting, state.AttemptingAt = "", 0
+			state.Attempting, state.AttemptingAt, state.AttemptingUnit = "", 0, nil
 			save()
 			return false
 		}
 		execErrStreak = 0
 		// Reaching here means the subset ran and did not panic the kernel.
 		state.Memo[key] = false
-		state.Attempting, state.AttemptingAt = "", 0
+		state.Attempting, state.AttemptingAt, state.AttemptingUnit = "", 0, nil
 		state.CleanMs += time.Since(probeStart).Milliseconds()
 		state.CleanProbes++
 		save()
@@ -403,7 +427,7 @@ const maxExecCalls = 64
 // The mask stays out of the memo; the caller counts hangs across reboots and
 // decides when a subset that keeps hanging is the answer.
 func failHang(state *ddState, statePath, culpritPath, key string, data []byte) {
-	state.Attempting, state.AttemptingAt = "", 0
+	state.Attempting, state.AttemptingAt, state.AttemptingUnit = "", 0, nil
 	state.Verifying, state.VerifyingAt = "", 0
 	state.Hanging, state.HangingAt = key, gateNow()
 	saveHang(culpritPath, data)
@@ -517,6 +541,10 @@ func verifyCulprit(target *prog.Target, state *ddState, statePath, culpritPath s
 			data := renderItems(items[:hung+1])
 			if *flagTargetHang {
 				hangReproduced(state, statePath, culpritPath, key, data, true)
+			}
+			if state.CrashRing {
+				// Another bug: the re-check fails after the reboot (recoverRingHang).
+				state.noteOtherHang(key, items[hung].unit, true)
 			}
 			failHang(state, statePath, culpritPath, key, data)
 		}

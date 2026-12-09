@@ -152,6 +152,17 @@ func main() {
 		tool.Fail(err)
 	}
 
+	// Ring-crash triage: the ring pipeline with a panic as the positive
+	// (ringhang.go). Its checkpoints are crash-mode ones, never a hang job's.
+	if *flagCrashRing {
+		if *flagTargetHang || *flagHangRing {
+			tool.Failf("-crash-ring minimizes a panic: it excludes -hang-ring and -target_hang")
+		}
+		if err := runCrashRing(target, dir); err != nil {
+			tool.Failf("crash-ring failed: %v", err)
+		}
+		return
+	}
 	if *flagTargetHang || *flagHangRing {
 		if *flagTargetSig != "" {
 			tool.Failf("-target_hang and -target_sig are exclusive: a hang job has no panic to match")

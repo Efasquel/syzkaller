@@ -266,6 +266,37 @@ type ddState struct {
 	// verified hang culprit carries into the campaign's known-hangs list.
 	VerifiedAt   float64 `json:"verified_at,omitempty"`
 	VerifiedBoot float64 `json:"verified_boot,omitempty"`
+	// CrashRing marks a checkpoint written by a -crash-ring stage (ringhang.go):
+	// a crash search over ring slots, where a probe that HANGS is another bug
+	// (OtherHangs) rather than an obstacle to retry. Part of the identity, like
+	// TargetHang: no other pipeline reuses its memo, nor it theirs. omitempty, so
+	// every other checkpoint is byte-for-byte what it was.
+	CrashRing bool `json:"crash_ring,omitempty"`
+	// AttemptingUnit is, for a -crash-ring probe in flight, the unit (ring slot)
+	// of the program last handed to the executor: written, fsync'd, just before
+	// each program of the probe is sent (seqOnSend). The panic that ends the
+	// probe ends the process too, so this is the only record of which program
+	// was running. nil when unknown (0 is a valid slot).
+	AttemptingUnit *int `json:"attempting_unit,omitempty"`
+	// CrashedAt maps a mask that crashed to the unit AttemptingUnit named when
+	// the box went down -- the -crash-ring counterpart of HungAt: the slots after
+	// it never ran.
+	CrashedAt map[string]int `json:"crashed_at,omitempty"`
+	// OtherHangs are -crash-ring probes whose program never returned: a hang is
+	// ANOTHER bug there, not the panic being minimized. The process exits for a
+	// reboot as for any hang (failHang); the next launch on a new boot memoizes
+	// the mask as not reproducing (or, for a re-check, fails verification) so the
+	// search moves on instead of hanging on it again.
+	OtherHangs []otherHang `json:"other_hangs,omitempty"`
+}
+
+// otherHang is one -crash-ring probe that hung: its mask, when, the unit (ring
+// slot) whose program did not return, and whether it was the verification.
+type otherHang struct {
+	Mask      string  `json:"mask"`
+	At        float64 `json:"at"`
+	Unit      int     `json:"unit"`
+	Verifying bool    `json:"verifying,omitempty"`
 }
 
 func (s *ddState) setHungAt(key string, unit int) {
@@ -403,14 +434,16 @@ func loadDdState(path string, nUnits int, hash, kind string, gates ...*crashGate
 // ddState.RingHash); "" for a single-program reduction.
 func loadDdStateRing(path string, nUnits int, hash, kind, ringHash string, gate *crashGate) *ddState {
 	fresh := &ddState{Kind: kind, NUnits: nUnits, ProgHash: hash, Memo: map[string]bool{},
-		TargetHang: *flagTargetHang, RingHash: ringHash}
+		TargetHang: *flagTargetHang, RingHash: ringHash, CrashRing: *flagCrashRing}
 	s := readDdState(path)
 	// A recorded kind that disagrees with a caller-asserted kind is a mismatch;
 	// an empty caller kind (emit) accepts whatever was recorded.
 	kindClash := s != nil && kind != "" && s.Kind != "" && s.Kind != kind
 	// So is a checkpoint from the other target mode: its positives are hangs
 	// where this run wants panics, or the reverse. Emit (kind "") reads either.
-	modeClash := s != nil && kind != "" && s.TargetHang != *flagTargetHang
+	// A -crash-ring checkpoint is its own mode too: its hangs are memoized as
+	// negatives, which no other pipeline does.
+	modeClash := s != nil && kind != "" && (s.TargetHang != *flagTargetHang || s.CrashRing != *flagCrashRing)
 	// And a checkpoint for another ring (or for no ring at all).
 	ringClash := s != nil && kind != "" && s.RingHash != ringHash
 	if s == nil || s.NUnits != nUnits || s.ProgHash != hash || kindClash || modeClash || ringClash {
@@ -441,6 +474,9 @@ func loadDdStateRing(path string, nUnits int, hash, kind, ringHash string, gate 
 			s.HangMs += int64(*flagProgTimeout)*1000 + max(0, int64((gateNow()-s.HangingAt)*1000))
 			s.HangProbes++
 		}
+		if s.CrashRing {
+			s.recoverRingHang(s.Hanging, nUnits)
+		}
 		s.Hanging, s.HangingAt = "", 0
 	}
 	if s.HungAt == nil {
@@ -451,16 +487,50 @@ func loadDdStateRing(path string, nUnits int, hash, kind, ringHash string, gate 
 			delete(s.HungAt, key)
 		}
 	}
-	s.recoverAttempt(s.Attempting, s.AttemptingAt, nUnits, gate)
+	for key := range s.CrashedAt {
+		if _, ok := s.Memo[key]; !ok {
+			delete(s.CrashedAt, key)
+		}
+	}
+	key, unit := s.Attempting, s.AttemptingUnit
+	s.AttemptingUnit = nil
+	s.recoverAttempt(key, s.AttemptingAt, nUnits, gate)
+	s.noteCrashedAt(key, unit)
 	s.recoverVerify(s.Verifying, s.VerifyingAt, nUnits, gate)
 	// A lost rename leaves the pending checkpoint stranded in the temp file.
 	if tmp := readDdState(path + ".tmp"); tmp != nil && tmp.NUnits == nUnits && tmp.ProgHash == hash {
 		if newer(path+".tmp", path) {
 			s.recoverAttempt(tmp.Attempting, tmp.AttemptingAt, nUnits, gate)
+			s.noteCrashedAt(tmp.Attempting, tmp.AttemptingUnit)
 			s.recoverVerify(tmp.Verifying, tmp.VerifyingAt, nUnits, gate)
 		}
 	}
 	return s
+}
+
+// noteCrashedAt records, for a pending probe just recovered as a crash, the
+// unit its program was running in (AttemptingUnit, saved before each program
+// was sent). Only for a positive: a probe recovered as anything else has no
+// slot to anchor on. A no-op outside -crash-ring, where no unit is saved.
+func (s *ddState) noteCrashedAt(key string, unit *int) {
+	if unit == nil || key == "" || !s.Memo[key] {
+		return
+	}
+	if s.CrashedAt == nil {
+		s.CrashedAt = map[string]int{}
+	}
+	s.CrashedAt[key] = *unit
+}
+
+// stoppedAt is the unit a positive probe of mask key stopped in, when known:
+// the slot whose program hung (HungAt, -hang-ring) or was running when the box
+// went down (CrashedAt, -crash-ring). The slots after it never ran.
+func (s *ddState) stoppedAt(key string) (int, bool) {
+	if j, ok := s.HungAt[key]; ok {
+		return j, true
+	}
+	j, ok := s.CrashedAt[key]
+	return j, ok
 }
 
 // recoverVerify records an in-flight verification as confirmed: the box went
@@ -492,6 +562,11 @@ func (s *ddState) recoverVerify(key string, at float64, nConns int, gate *crashG
 		return
 	}
 	s.VerifiedCrash = key
+	if s.CrashRing {
+		// When the culprit crashed on its own: the re-check's start (the panic
+		// ended that boot, so which boot it ran on is not read here).
+		s.VerifiedAt = at
+	}
 }
 
 // validMask reports whether key is a hex mask that could be a configuration of
