@@ -231,12 +231,6 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 	if err := os.Remove(culpritPath); err != nil && !os.IsNotExist(err) {
 		return stageResult{}, fmt.Errorf("remove stale culprit: %w", err)
 	}
-	// Consecutive probes that never reached the kernel because the executor died.
-	// These carry NO information about the subset, and recording them as negatives
-	// silently produces a confident wrong answer -- one real run fabricated 12,692
-	// "no crash" verdicts from an unwritable working directory without executing a
-	// single program.
-	execErrStreak := 0
 	save := func() {
 		if err := saveDdState(statePath, state); err != nil {
 			failf("checkpoint: %v", err)
@@ -300,6 +294,13 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 			}
 		}
 		res, err := execProbe(target, progs, onSend)
+		// An executor error means the probe never reached the kernel: retry the
+		// same probe (a session that failed to start is often transient).
+		for attempt := 1; err != nil && !errors.Is(err, errProgHang) && attempt < maxProbeAttempts; attempt++ {
+			log.Logf(0, "  (executor error, box still up -- the probe did not run; attempt %d of %d: %v)",
+				attempt+1, maxProbeAttempts, err)
+			res, err = execProbe(target, progs, onSend)
+		}
 		if err != nil {
 			// A hang is not an executor error and must not be counted as one.
 			// Hunting a hang, it is the answer (hang.go); otherwise an obstacle,
@@ -319,24 +320,22 @@ func minimizeStage(target *prog.Target, hash, statePath, culpritPath string,
 				}
 				failHang(state, statePath, culpritPath, key, data)
 			}
-			execErrStreak++
-			log.Logf(0, "  (executor error, box still up — NOT recorded, %d in a row: %v)",
-				execErrStreak, err)
-			if execErrStreak >= maxExecErrStreak {
-				failf("the executor failed %d probes in a row (last: %v).\n"+
-					"Nothing has been tested, so minimization cannot make progress. The usual "+
-					"cause is a working directory the invoking user cannot write: the executor "+
-					"creates its shmem file and per-program tmpdir relative to its cwd, and dies "+
-					"with \"SYZFAIL: shmem open failed ... errno 13\". Run from a directory that "+
-					"user owns.", execErrStreak, err)
-			}
-			// Leave the memo untouched: a subset we never managed to run must be
-			// re-probed on a later boot, not replayed as a verdict we never measured.
+			// The probe never ran. Returning false here would be read by the search
+			// as "does not reproduce" -- not memoized, but acted on: a step that
+			// probes the full set first would end the stage as no-repro without a
+			// single program having run (what a version-mismatched executor did to
+			// three crash-ring jobs on 10/12). So there is no verdict to give: leave
+			// the memo untouched and end the launch; the driver relaunches it.
 			state.Attempting, state.AttemptingAt, state.AttemptingUnit = "", 0, nil
 			save()
-			return false
+			failf("the executor could not run probe %v after %d attempts (last: %v).\n"+
+				"Nothing was tested, so no verdict is recorded. The usual causes: a working "+
+				"directory the invoking user cannot write (the executor creates its shmem file "+
+				"and per-program tmpdir relative to its cwd and dies with \"SYZFAIL: shmem open "+
+				"failed ... errno 13\"), or a syz-ring-repro and syz-executor from different "+
+				"builds (\"mismatching manager/executor git revisions\").",
+				setBits(mask), maxProbeAttempts, err)
 		}
-		execErrStreak = 0
 		// Reaching here means the subset ran and did not panic the kernel.
 		state.Memo[key] = false
 		state.Attempting, state.AttemptingAt, state.AttemptingUnit = "", 0, nil
@@ -616,3 +615,8 @@ var probesThisBoot int
 // How many back-to-back executor failures mean the environment is broken rather
 // than a program being flaky. Small: a healthy run has essentially none.
 const maxExecErrStreak = 10
+
+// How many times a probe whose executor session failed to run is tried before
+// the launch ends without a verdict (minimizeStage): an unrun probe is never a
+// "no crash".
+const maxProbeAttempts = 3

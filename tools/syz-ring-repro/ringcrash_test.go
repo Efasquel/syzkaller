@@ -503,3 +503,47 @@ func TestHangRingStillCutsAtTheMarker(t *testing.T) {
 		t.Errorf("crash mode: H = %d over %d slots, want 13 over 4", hid, len(entries))
 	}
 }
+
+// A probe the executor could not run is retried; it is never a "no crash". On
+// 10/12 a syz-ring-repro built without the executor's revision failed every
+// session, and each crash-ring job ended no-repro on step 0 without a single
+// program having run.
+func TestRingCrashRetriesAProbeTheExecutorDidNotRun(t *testing.T) {
+	w := newCrashWorld(t, 1)
+	w.crashes = func(_ int, _ bool, p *prog.Prog) bool { return has(p, selH) }
+	fails := 1
+	inner := execSequence
+	execSequence = func(tgt *prog.Target, progs []*prog.Prog) (seqResult, error) {
+		if fails > 0 {
+			fails--
+			return seqResult{Hung: -1}, fmt.Errorf("aborting RPC server: mismatching revisions")
+		}
+		return inner(tgt, progs)
+	}
+	st := w.run()
+	if st.Result != ringVerified {
+		t.Fatalf("result %q, want verified after one retried executor failure", st.Result)
+	}
+}
+
+func TestRingCrashUnrunProbeEndsTheLaunchWithoutAVerdict(t *testing.T) {
+	w := newCrashWorld(t, 1)
+	calls := 0
+	execSequence = func(*prog.Target, []*prog.Prog) (seqResult, error) {
+		calls++
+		return seqResult{Hung: -1}, fmt.Errorf("aborting RPC server: mismatching revisions")
+	}
+	outcome, msg := w.launch()
+	if outcome != "exit" || !strings.Contains(msg, "could not run probe") {
+		t.Fatalf("outcome %q msg %q, want an exit for an unrun probe", outcome, msg)
+	}
+	if calls != maxProbeAttempts {
+		t.Errorf("%d attempts, want %d", calls, maxProbeAttempts)
+	}
+	if st := w.state(); st.Result != "" {
+		t.Errorf("result %q recorded for a probe that never ran", st.Result)
+	}
+	if s := w.checkpoint("crash_slot_state.json"); len(s.Memo) != 0 || s.Attempting != "" {
+		t.Errorf("memo %v attempting %q, want nothing decided", s.Memo, s.Attempting)
+	}
+}
