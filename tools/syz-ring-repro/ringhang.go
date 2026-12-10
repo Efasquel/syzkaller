@@ -289,9 +289,17 @@ const (
 )
 
 // loadHangRing reads the ring and keeps the slots that ran up to the hang (or
-// the crash): ids <= H, H from the executing marker (the newest slot when there
-// is none).
-func loadHangRing(target *prog.Target, dir string) ([]slotEntry, int, []string, error) {
+// the crash): ids <= H. For a hang (trustMarker), H is the executing marker (the
+// newest slot when there is none). For a panic, H is the NEWEST slot, whatever
+// the marker says: the marker is written without fsync (rpcserver
+// RingBuffer.MarkExecuting), which is enough for a hang -- the kernel keeps
+// running and the page cache reaches the disk -- but a panic loses its last
+// update, so it can name a program that had already finished while the one
+// after it was running. Slots are fsync'd before each program is sent, so they
+// are the reliable record; the step-0 replay then finds the slot the box dies
+// in (CrashedAt) and step 1 anchors there. A newest slot that never ran during
+// fuzzing (queued behind the running one) costs one cheap unit of the search.
+func loadHangRing(target *prog.Target, dir string, trustMarker bool) ([]slotEntry, int, []string, error) {
 	entries, err := loadRingBuffer(target, dir)
 	if err != nil {
 		return nil, 0, nil, err
@@ -300,7 +308,15 @@ func loadHangRing(target *prog.Target, dir string) ([]slotEntry, int, []string, 
 		return nil, 0, nil, fmt.Errorf("no valid programs in %s", dir)
 	}
 	hid, ok := readExecutingID(dir)
-	if !ok {
+	switch {
+	case !trustMarker:
+		newest := entries[len(entries)-1].id
+		if ok && hid != newest {
+			log.Logf(0, "Executing marker says id=%d, but after a panic it can be stale (not fsync'd): "+
+				"keeping every slot up to the newest, id=%d.", hid, newest)
+		}
+		hid = newest
+	case !ok:
 		hid = entries[len(entries)-1].id
 		log.Logf(0, "No executing marker in %s: taking the newest slot (id=%d) as the one that %s.",
 			dir, hid, reproPast())
@@ -570,7 +586,7 @@ func runCrashRing(target *prog.Target, dir string) error {
 }
 
 func runRing(target *prog.Target, dir string, m ringMode) error {
-	entries, hid, skipped, err := loadHangRing(target, dir)
+	entries, hid, skipped, err := loadHangRing(target, dir, !m.crash)
 	if err != nil {
 		return err
 	}
