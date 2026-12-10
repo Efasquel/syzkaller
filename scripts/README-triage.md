@@ -376,7 +376,17 @@ marker; the newest slot without one) is benched as an UNVERIFIED lead. Only a
 merge-pipeline job benches every selector of its culprit via `-emit-json`. If the budget runs out meanwhile, the job is
 finished before the campaign moves on. If triage can't finish within
 `triage_max_boots` advances, or a hang needs a reboot the box cannot do itself,
-the campaign halts with a reason for a human to look. `status` shows the phase:
+the campaign halts with a reason for a human to look.
+
+Crash benches are not permanent: they go on **probation**. Once the item has
+had no new coverage (from `cover.log` and the archived `results/cover-*.log`)
+for max(30 min, 2 x the gap between its last two coverage increases), counted
+from the later of that last increase and the bench, the crash bench is lifted
+and the session restarts with its call back in. If the same signature panics
+again it is re-benched at once, without triage, and the timer restarts.
+Hang benches (`hang:<id>`, `hang-known:<id>`) stay permanent. Set
+`"crash_probation": false` in the campaign's `defaults` for permanent crash
+benches. `status` shows the phase:
 
 ```sh
 scripts/fuzz-campaign.py status <campaign>   # phase, triage job, benched sigs
