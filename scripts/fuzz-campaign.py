@@ -1866,7 +1866,7 @@ def bench_lead_program(s, cfg, key, program, why, verified=False, selectors=None
     return True
 
 
-HANG_BENCH_CALL_RE = re.compile(r"^\s*(?:r\d+\s*=\s*)?(syz_IOConnect(?:Call\w*Method|Trap\d+)[\w$]*)\(")
+HANG_BENCH_CALL_RE = re.compile(r"^\s*(?:r\d+\s*=\s*)?(syz_IOConnect(?:Call\w*Method|Trap\d+|SetCFProperties)[\w$]*)\(")
 
 
 def last_hang_call(program):
@@ -6251,8 +6251,10 @@ def save_qstate(cfg, qs):
 
 # The syscall kinds the quarantine can bench. IOServiceOpen/Close are what the
 # others need to run at all, so disabling one would not isolate a crash -- it
-# would turn the whole user client off.
-BENCHABLE_KINDS = ("syz_IOConnectCallMethod", "syz_IOConnectTrap")
+# would turn the whole user client off. syz_IOConnectSetCFProperties drives an
+# open connection like a method (the setProperties channel), so a culprit that
+# ends on one can bench it.
+BENCHABLE_KINDS = ("syz_IOConnectCallMethod", "syz_IOConnectTrap", "syz_IOConnectSetCFProperties")
 
 
 _BENCHABLE_MEMO = {}
@@ -6326,7 +6328,8 @@ def quarantine_summary(qs, total=None):
                                     ", " + tail if tail else "")
 
 
-SELECTOR_KINDS = {"syz_IOConnectCallMethod": "call", "syz_IOConnectTrap": "trap"}
+SELECTOR_KINDS = {"syz_IOConnectCallMethod": "call", "syz_IOConnectTrap": "trap",
+                  "syz_IOConnectSetCFProperties": "props"}
 
 
 def short_selectors(names):

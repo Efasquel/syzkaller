@@ -132,7 +132,8 @@ func describeConnection(p *prog.Prog, c connection) string {
 // labelled differently rather than both being called a selector.
 func describeCall(call *prog.Call, idx int) string {
 	s := callKind(call.Meta.Name)
-	if isConnectCall(call.Meta.Name) && len(call.Args) > 1 {
+	// A props call's arg 1 is its plist, not a dispatch value: nothing to append.
+	if (isMethodCall(call.Meta.Name) || isTrapCall(call.Meta.Name)) && len(call.Args) > 1 {
 		if sel, ok := call.Args[1].(*prog.ConstArg); ok {
 			label := "sel"
 			if isTrapCall(call.Meta.Name) {
@@ -154,6 +155,8 @@ func callKind(name string) string {
 		return "Trap"
 	case isMethodCall(name):
 		return "Method"
+	case isPropsCall(name):
+		return "SetProps"
 	}
 	return name
 }

@@ -68,7 +68,9 @@ func emitSyscalls(p *prog.Prog) (names, warnings []string) {
 		}
 		seen[c.Meta.Name] = true
 		names = append(names, c.Meta.Name)
-		if freeDispatchArg(c) {
+		// A props call dispatches on no integer: disabling it drops one plist
+		// channel, not a range of selectors, so there is nothing to warn about.
+		if !isPropsCall(c.Meta.Name) && freeDispatchArg(c) {
 			what, plural := "selector", "selectors"
 			if isTrapCall(c.Meta.Name) {
 				what, plural = "trap index", "trap indices"

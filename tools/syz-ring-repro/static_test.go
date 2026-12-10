@@ -105,3 +105,25 @@ syz_IOServiceClose(r0)
 		t.Fatalf("expected 4 calls, got %d", len(reduced.Calls))
 	}
 }
+
+// syz_IOConnectSetCFProperties drives an open connection (the setProperties
+// channel) and produces nothing, so every stage that reduces or benches connect
+// calls must treat it as one -- but it has no selector to report.
+func TestPropsCallIsAConnectCall(t *testing.T) {
+	for _, name := range []string{"syz_IOConnectSetCFProperties",
+		"syz_IOConnectSetCFProperties$IONetworkUserClient"} {
+		if !isConnectCall(name) || !isPropsCall(name) {
+			t.Errorf("%s: not a connect/props call", name)
+		}
+		if isMethodCall(name) || isTrapCall(name) || isOpenCall(name) || isCloseCall(name) {
+			t.Errorf("%s: misclassified as a method, trap, open or close", name)
+		}
+		if got := callKind(name); got != "SetProps" {
+			t.Errorf("callKind(%s) = %q, want SetProps", name, got)
+		}
+	}
+	// The service form names a service, not a connection: not a connect call.
+	if isConnectCall("syz_IORegistryEntrySetCFProperties$IONetworkStack") {
+		t.Error("syz_IORegistryEntrySetCFProperties is not a connect call")
+	}
+}
