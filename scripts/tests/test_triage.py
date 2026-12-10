@@ -415,7 +415,9 @@ class OutcomeTest(JobFixture, unittest.TestCase):
                 ("syz_IOConnectCallMethod$a(r0, 0x1)\n", True),
                 ("syz_IOConnectCallAsyncMethod$a(r0, 0x1)\n", True),
                 ("syz_IOConnectTrap$a(r0, 0x1)\n", True),
-                ("r1 = syz_IOConnectTrap$a(r0, 0x1)\n", True)):
+                ("r1 = syz_IOConnectTrap$a(r0, 0x1)\n", True),
+                ("syz_IOConnectSetCFProperties$a(r0, &AUTO, 0x10)\n", True),
+                ("syz_IORegistryEntrySetCFProperties$s(&AUTO, &AUTO, 0x10)\n", False)):
             prog.write_text(text)
             self.assertIs(triage.has_connect_calls(prog), want, text)
         self.assertTrue(triage.has_connect_calls(self.jdir / "missing.syz"))

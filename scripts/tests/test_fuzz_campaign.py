@@ -4001,6 +4001,23 @@ class QuarantineViewTest(unittest.TestCase):
             with mock.patch.object(fc, "REPO_ROOT", root / "elsewhere"):
                 self.assertIsNone(fc.benchable_syscalls(str(cfg)))   # no descriptions here
 
+    def test_benchable_syscalls_include_the_connection_props_call(self):
+        # syz_IOConnectSetCFProperties drives an open connection like a method,
+        # so a culprit ending on one can bench it; the service form cannot be.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sys/darwin").mkdir(parents=True)
+            (root / "sys/darwin/iokit_X.txt").write_text(
+                "syz_IOConnectCallMethod$X_Client_0(c connection)\n"
+                "syz_IOConnectSetCFProperties$X_Client(c connection)\n"
+                "syz_IORegistryEntrySetCFProperties$X(name ptr[in, string])\n")
+            cfg = write_cfg(root, {"target": "darwin/arm64", "enable_syscalls": [
+                "syz_IOConnectCallMethod$X_Client_0", "syz_IOConnectSetCFProperties$X_Client",
+                "syz_IORegistryEntrySetCFProperties$X"]})
+            with mock.patch.object(fc, "REPO_ROOT", root):
+                self.assertEqual(fc.benchable_syscalls(str(cfg)), [
+                    "syz_IOConnectCallMethod$X_Client_0", "syz_IOConnectSetCFProperties$X_Client"])
+
     def test_detailed_view_is_one_row_per_crash_with_short_selectors(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = write_cfg(Path(tmp), {"target": "darwin/arm64"})
@@ -4717,6 +4734,18 @@ class HangTriageTest(unittest.TestCase):
         self.assertTrue(any("WARNING" in m and "Foo_1 #0" in m for m in logged), logged)
         self.assertEqual(fc.last_hang_call(culprit),
                          ("syz_IOConnectCallMethod$Foo_9", ["syz_IOConnectCallMethod$Foo_1 #0"]))
+
+    def test_a_culprit_ending_on_a_props_call_benches_it(self):
+        # The setProperties channel on a connection is benchable like a method:
+        # when it is the culprit's last call, it is the one to go.
+        culprit = self.dir / "final_culprit.syz"
+        culprit.write_text("r0 = syz_IOServiceOpen$Foo(0x0)\n"
+                           "syz_IOConnectCallMethod$Foo_1(r0)\n"
+                           "syz_IOConnectSetCFProperties$Foo(r0, &AUTO, 0x10)\n"
+                           "syz_IOServiceClose(r0)\n")
+        self.assertEqual(fc.last_hang_call(culprit), ("syz_IOConnectSetCFProperties$Foo", []))
+        calls, selectors, _ = fc.knownhangs.parse_calls(culprit.read_text())
+        self.assertEqual(selectors, ["syz_IOConnectCallMethod$Foo_1", "syz_IOConnectSetCFProperties$Foo"])
 
     def test_each_verified_culprit_benches_its_own_last_call(self):
         # A second hang in the same driver: its culprit's last call is the next

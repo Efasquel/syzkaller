@@ -61,19 +61,30 @@ func isTrapCall(name string) bool {
 	return strings.HasPrefix(name, "syz_IOConnectTrap")
 }
 
-// isConnectCall is the union of the two, and it is a behavioural category rather
-// than a naming one: a call that drives an already-open user client, consuming
-// an io_connect_t as arg 0 and producing no resource. That is precisely what
-// makes it safe to drop without breaking a resource link, and groupable under
-// the open that produced its handle -- so every stage that reduces a program
-// tests this rather than either half, and a new call of this shape is covered by
-// changing one function.
+// isPropsCall matches the setProperties channel on a connection:
+// syz_IOConnectSetCFProperties hands a plist to the user client's
+// setProperties override through io_connect_set_properties. It dispatches on no
+// integer (arg 1 is the plist), so it is neither a method nor a trap where a
+// selector or trap index is reported, but it drives an open connection like
+// them. (syz_IORegistryEntrySetCFProperties names a service, not a connection,
+// and is not one.)
+func isPropsCall(name string) bool {
+	return strings.HasPrefix(name, "syz_IOConnectSetCFProperties")
+}
+
+// isConnectCall is the union of the three, and it is a behavioural category
+// rather than a naming one: a call that drives an already-open user client,
+// consuming an io_connect_t as arg 0 and producing no resource. That is
+// precisely what makes it safe to drop without breaking a resource link, and
+// groupable under the open that produced its handle -- so every stage that
+// reduces a program tests this rather than any one kind, and a new call of this
+// shape is covered by changing one function.
 //
 // The category has a real edge: a syz_IOConnectMapMemory would NOT belong here.
 // It consumes a connection but produces a mapping later calls reference, so it
 // is not freely removable.
 func isConnectCall(name string) bool {
-	return isMethodCall(name) || isTrapCall(name)
+	return isMethodCall(name) || isTrapCall(name) || isPropsCall(name)
 }
 
 // isOpenCall / isCloseCall match IOServiceOpen / IOServiceClose and their

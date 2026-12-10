@@ -775,11 +775,11 @@ def keep_conn_culprit(st, culprit):
 # The calls MINIMIZE_CALLS can drop: the ones that drive an open user client.
 # Keep in step with isConnectCall in tools/syz-ring-repro/static.go.
 CONNECT_CALL_PREFIXES = ("syz_IOConnectCallMethod", "syz_IOConnectCallAsyncMethod",
-                         "syz_IOConnectTrap")
+                         "syz_IOConnectTrap", "syz_IOConnectSetCFProperties")
 
 
 def has_connect_calls(prog):
-    """True when the program at `prog` has a method or trap call. An unreadable
+    """True when the program at `prog` has a method, trap or setProperties call. An unreadable
     program counts as having some, so the stage runs and reports the real error."""
     try:
         lines = Path(prog).read_text().splitlines()

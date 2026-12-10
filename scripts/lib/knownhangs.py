@@ -51,7 +51,7 @@ VERSION = 1
 
 _CALL = re.compile(r"^\s*(?:r\d+\s*=\s*)?([\w$]+)\(")
 _ASYNC = re.compile(r"\)\s*\([^()]*\basync\b[^()]*\)\s*$")
-_CONNECT = re.compile(r"^syz_IOConnect(?:Call\w*Method|Trap\d+)")
+_CONNECT = re.compile(r"^syz_IOConnect(?:Call\w*Method|Trap\d+|SetCFProperties)")
 
 
 def parse_calls(text):
