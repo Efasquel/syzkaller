@@ -120,7 +120,8 @@ class NormalizeTest(TreeTest):
         self.assertIs(out["watch_window"], True)
         self.assertEqual(out["defaults"], {"max_hours": 6, "max_plateau_hours": None,
                                            "reuse_known_culprits": False,
-                                           "reuse_known_hangs": True})
+                                           "reuse_known_hangs": True,
+                                           "crash_probation": True})
         self.assertEqual(out["limits"], {"max_crashes": 20, "min_free_gb": 20.0,
                                          "crashloop_limit": 15})
         item = out["items"][0]
@@ -381,7 +382,8 @@ class NormalizedShapeTest(TreeTest):
             pl.normalize(dict(p, fresh_boot="yes"), self.root)
         self.assertEqual(n["defaults"], {"max_hours": 2, "max_plateau_hours": None,
                                          "reuse_known_culprits": True,
-                                         "reuse_known_hangs": True})
+                                         "reuse_known_hangs": True,
+                                         "crash_probation": True})
         self.assertEqual(n["limits"], {"max_crashes": 7, "min_free_gb": 20.0,
                                        "crashloop_limit": 15})
         self.assertEqual(n["items"], [

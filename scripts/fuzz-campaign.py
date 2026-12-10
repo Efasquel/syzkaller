@@ -2767,6 +2767,9 @@ def handle_crash(s, d, info):
         if match is False:
             log("crash %s: the backtrace blames %s, not the fuzzed kext %s"
                 % (sig, last.get("crashing_kext"), inc.get("fuzzed_kext") or "?"))
+    if probation_recurrence(s, sig):
+        inc["decision"] = "re-benched (probation)"
+        return False
     if sig in (s.get("exhausted_sigs") or []):
         exhausted_recurrence(s, sig, info)
         inc["decision"] = "exhausted (%s)" % ((s.get("exhausted_why") or {}).get(sig)
@@ -3150,6 +3153,10 @@ def supervise(s, d, sid, budget):
         # (it re-reads disable_syscalls), so surface it as an outcome the loop
         # handles by re-applying the config and resuming the same config.
         if quarantine_rotate_due(s):
+            return "rotate"
+        # Crash-bench probation: lifting a bench also needs a restart.
+        if quarantine_probation_due(s, d):
+            s["q_restart_why"] = "probation"
             return "rotate"
         # Commits only when the corpus or coverage moved (fuzz-results decides),
         # and at most every results_commit_seconds: a poll is now 1 min, and a
@@ -3598,7 +3605,10 @@ def cmd_run(name):
         if outcome == "rotate":
             # A SOFT group rotated: stop and resume the SAME config (budget kept);
             # ensure_running re-applies the now-rotated disabled set on resume.
-            log("SOFT rotation due on %s; restarting to apply" % config_id(cfg))
+            log("%s on %s; restarting to apply"
+                % ("crash bench(es) put on probation"
+                   if s.pop("q_restart_why", None) == "probation" else "SOFT rotation due",
+                   config_id(cfg)))
             info = inspect(s["session_id"])
             close_run(s, info, time.time() if info.get("pid_alive") else run_end_epoch(info))
             if info.get("pid_alive"):
@@ -6323,7 +6333,8 @@ def quarantine_summary(qs, total=None):
     byd = {}
     for rec in (qs.get("catalog") or {}).values():
         byd[rec.get("disposition")] = byd.get(rec.get("disposition"), 0) + 1
-    tail = ", ".join("%d %s" % (byd[k], k) for k in (qm.TOLERATED, qm.SUSPECTED) if byd.get(k))
+    tail = ", ".join("%d %s" % (byd[k], k) for k in (qm.TOLERATED, qm.SUSPECTED, qm.PROBATION)
+                     if byd.get(k))
     return "%d%s disabled (%s)%s" % (len(disabled), of, ", ".join(parts),
                                     ", " + tail if tail else "")
 
@@ -6388,6 +6399,11 @@ def quarantine_lines(cfg, qs):
                    qm.SUSPECTED: "watching"}.get(disp, disp or "-")
             if disp == qm.TOLERATED:
                 now = "tolerated %d/%s" % (rec.get("repetition_count", 0), budget or "?")
+            elif disp == qm.PROBATION:
+                now = "probation since %s (w%d)" % (timefmt.fmt(rec.get("unbenched_at"), short=True),
+                                                    rec.get("windows", 0))
+            elif rec.get("windows"):
+                now += " (w%d)" % rec["windows"]
             row = [sig, rec.get("category") or "-", now, str(rec.get("occurrence_count", 0)),
                    ", ".join(sel(n) for n in rec.get("culprit_selectors") or []) or "-"]
             if escapes:
@@ -6746,6 +6762,117 @@ def quarantine_rotate_due(s):
         save_qstate(cfg, qs)
         return True
     return False
+
+
+def cfg_workdir(cfg):
+    """The workdir a config fuzzes in: item.json's for an effective config,
+    else the config's own `workdir`. None if neither says."""
+    meta = item_meta(cfg)
+    if meta and meta.get("workdir"):
+        return Path(meta["workdir"])
+    w = (read_json(Path(cfg)) or {}).get("workdir") if cfg else None
+    return Path(w) if w else None
+
+
+_COVER_TIMES_MEMO = {}
+
+
+def cover_increase_times(workdir):
+    """The times at which the item's coverage grew (qm.coverage_increase_times)
+    over its archived cover logs (results/cover-*.log, earlier sessions) then
+    the live cover.log. Cached on the files' (name, mtime, size)."""
+    if not workdir:
+        return []
+    workdir = Path(workdir)
+    files = sorted((workdir / "results").glob("cover-*.log"))
+    if (workdir / planlib.COVER_LOG).exists():
+        files.append(workdir / planlib.COVER_LOG)
+    key = []
+    for f in files:
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        key.append((str(f), st.st_mtime, st.st_size))
+    key = tuple(key)
+    memo = _COVER_TIMES_MEMO.get(str(workdir))
+    if memo and memo[0] == key:
+        return memo[1]
+
+    def lines():
+        for f, _, _ in key:
+            try:
+                with open(f, errors="replace") as fh:
+                    for ln in fh:
+                        yield ln
+            except OSError:
+                continue
+    times = qm.coverage_increase_times(lines())
+    _COVER_TIMES_MEMO[str(workdir)] = (key, times)
+    return times
+
+
+def _hmm(seconds):
+    """Seconds as h:mm."""
+    m = int(max(seconds or 0, 0)) // 60
+    return "%d:%02d" % (m // 60, m % 60)
+
+
+def quarantine_probation_due(s, d, now=None):
+    """Lift every crash bench of the current config whose probation timer ran
+    out (qm.probation_due), persist and re-apply. Returns True when something
+    was unbenched: the caller restarts the session, as for a SOFT rotation.
+    Off with crash_probation: false in the campaign's defaults. Hang benches
+    are never candidates (qm.probation_selectors)."""
+    if not (d.get("defaults") or {}).get("crash_probation", True):
+        return False
+    cfg = s.get("current_config")
+    if not cfg:
+        return False
+    qs = load_qstate(cfg)
+    cands = [sig for sig in qs["catalog"] if qm.probation_selectors(qs, sig)]
+    if not cands:
+        return False
+    now = time.time() if now is None else now
+    times = cover_increase_times(cfg_workdir(cfg))
+    lifted = False
+    for sig in cands:
+        rec = qs["catalog"][sig]
+        timer = qm.probation_due(qs, rec, now, times)
+        if not timer["due"]:
+            continue
+        sels = qm.unbench(qs, sig, now_iso(), timer)
+        if not sels:
+            continue
+        lifted = True
+        log("probation: unbenched %s for %s after %s without new coverage "
+            "(wait max(%s, %s x gap %s); last new coverage %s) -- window %d"
+            % (", ".join(sels), sig, _hmm(timer["idle"]),
+               _hmm(qm._p(qs, "probation_min_s")), qm._p(qs, "probation_gap_factor"),
+               _hmm(timer["gap"]), timefmt.fmt_epoch(timer["t_last"], short=True),
+               rec["windows"]))
+    if lifted:
+        save_qstate(cfg, qs)
+        apply_disabled(cfg, qs)
+    return lifted
+
+
+def probation_recurrence(s, sig):
+    """A crash whose bench is on probation recurred: re-bench it at once (no
+    triage, not an escape). Returns True if it was on probation."""
+    cfg = s.get("current_config")
+    if not cfg:
+        return False
+    qs = load_qstate(cfg)
+    rec = qs["catalog"].get(sig)
+    if not rec or rec.get("disposition") != qm.PROBATION:
+        return False
+    qm.rebench(qs, sig, now_iso())
+    save_qstate(cfg, qs)
+    apply_disabled(cfg, qs)
+    log("probation: %s recurred in window %d; re-benched %s"
+        % (sig, rec.get("windows", 0), ", ".join(rec.get("probation_selectors") or [])))
+    return True
 
 
 def _target_config(name, config):

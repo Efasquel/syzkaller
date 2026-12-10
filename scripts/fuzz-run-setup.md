@@ -687,6 +687,17 @@ method/trap call (`bench_call`) is benched, as a *verified* single selector unde
 the signature (disabled), the way a hang triage's culprit is; the merge pipeline
 benches every selector its culprit names.
 
+A crash bench (a verified culprit, an escalated or HARD crash, an unverified
+lead of an exhausted signature) is on **probation**, not permanent: once the
+item has gone max(`probation_min_s` = 30 min, `probation_gap_factor` = 2 x the
+gap between its last two coverage increases) without new coverage, counted from
+the later of that increase and the (re-)bench, the call is unbenched and the
+session restarts (`probation: unbenched ...` in the log; `quarantine` shows
+`probation since ... (wN)`). The same signature panicking during probation
+re-benches it at once -- no triage, not an escape; a different signature takes
+the normal path. Hang benches are never lifted. `"crash_probation": false` in
+the plan's `defaults` keeps crash benches permanent.
+
 A **hang triage** (a program that wedged the executor while fuzzing, `--target-hang`,
 minimized over the ring up to it) ends differently: `DONE` benches the minimized
 culprit's LAST call under `hang:<hash>` as a *verified* single selector (disabled;

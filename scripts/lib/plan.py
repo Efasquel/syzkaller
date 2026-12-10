@@ -63,6 +63,10 @@ DEFAULTS = {
     # Bench every verified hang culprit's last call (bugs/known_hangs.json) at
     # item start, wherever it is enabled. A hang costs a reboot each time.
     "reuse_known_hangs": True,
+    # Lift a crash bench after a coverage stall and re-bench it if the crash
+    # recurs (quarantine.py, PROBATION). false: crash benches are permanent.
+    # Hang benches are permanent either way.
+    "crash_probation": True,
 }
 LIMITS = {
     "max_crashes": 20,

@@ -139,10 +139,11 @@ func wantProbes(t *testing.T, got, want []string) {
 	}
 }
 
-// The crash pipeline end to end: step 0 replays A B H (not D, queued behind
-// the program executing at the panic) and panics; step 1 finds A+H; step 2
-// merges them and reduces the method calls; step 3 verifies. Four reboots,
-// each a panic; the slot each panic hit is read back from the checkpoint.
+// The crash pipeline end to end: step 0 replays the whole ring, A B H D (the
+// marker names H, but after a panic it can be stale, so D is kept) and panics
+// in H, so D never runs; step 1 finds A+H; step 2 merges them and reduces the
+// method calls; step 3 verifies. Four reboots, each a panic; the slot each
+// panic hit is read back from the checkpoint.
 func TestRingCrashMergedPath(t *testing.T) {
 	w := newCrashWorld(t, 1)
 	w.crashes = crashesAfterA
@@ -155,7 +156,7 @@ func TestRingCrashMergedPath(t *testing.T) {
 		t.Errorf("slot culprit %v, want [0 2] (A and H)", st.SlotCulprit)
 	}
 	wantProbes(t, w.probes, []string{
-		"1:3 2:3 3:3 CRASH", // step 0: the ring up to H, D left out
+		"1:3 2:3 3:3 CRASH", // step 0: the whole ring, panics in H; D never runs
 		"3:3",               // step 1, k=0: H alone
 		"1:3 3:3 CRASH",     // k=1: A + H
 		"13:6 CRASH",        // step 2: A+H merged
@@ -176,7 +177,7 @@ func TestRingCrashMergedPath(t *testing.T) {
 	if !s.CrashRing || s.TargetHang {
 		t.Errorf("slot checkpoint crash_ring=%v target_hang=%v", s.CrashRing, s.TargetHang)
 	}
-	if s.CrashedAt["7"] != 2 || s.CrashedAt["5"] != 2 || s.AttemptingUnit != nil {
+	if s.CrashedAt["f"] != 2 || s.CrashedAt["5"] != 2 || s.AttemptingUnit != nil {
 		t.Errorf("crashed_at %v attempting_unit %v, want H (2) for both positives", s.CrashedAt,
 			s.AttemptingUnit)
 	}
@@ -220,16 +221,16 @@ func TestRingCrashReanchorsOnTheSlotThePanicHit(t *testing.T) {
 	}
 	// What the panic left on disk: the probe in flight and the slot running.
 	s := w.checkpoint("crash_slot_state.json")
-	if s.Attempting != "7" || s.AttemptingUnit == nil || *s.AttemptingUnit != 1 {
-		t.Fatalf("in flight: %q unit %v, want 7 in slot 1 (B)", s.Attempting, s.AttemptingUnit)
+	if s.Attempting != "f" || s.AttemptingUnit == nil || *s.AttemptingUnit != 1 {
+		t.Fatalf("in flight: %q unit %v, want f in slot 1 (B)", s.Attempting, s.AttemptingUnit)
 	}
 	w.reboot()
 	st := w.run()
 	if st.Result != ringVerified || !equalInts(st.SlotCulprit, []int{0, 1}) {
 		t.Fatalf("result %q slot culprit %v, want verified [0 1] (A and B)", st.Result, st.SlotCulprit)
 	}
-	if got := w.checkpoint("crash_slot_state.json").CrashedAt["7"]; got != 1 {
-		t.Errorf("crashed_at[7] = %d, want 1", got)
+	if got := w.checkpoint("crash_slot_state.json").CrashedAt["f"]; got != 1 {
+		t.Errorf("crashed_at[f] = %d, want 1", got)
 	}
 	wantProbes(t, w.probes, []string{
 		"1:3 2:3 CRASH", // step 0: the box went down in B; H never ran
@@ -451,5 +452,98 @@ func TestSeqOnSendSeesEachProgramBeforeItIsSent(t *testing.T) {
 			t.Fatal("a second program out before the first returned")
 		}
 		req.Done(&queue.Result{Status: queue.Success})
+	}
+}
+
+// After a panic the executing marker can be stale: it is written without fsync,
+// so the box can go down in a program sent AFTER the one the marker names (here
+// D, id 13, while the marker says H, id 12) -- what happened on vm2652-1 on
+// 10/12, where every such job ended no-repro because the crashing slot was cut
+// off. -crash-ring keeps every slot up to the newest; step 0 then finds the slot
+// the box went down in and the job converges on it.
+func TestRingCrashKeepsSlotsNewerThanAStaleMarker(t *testing.T) {
+	w := newCrashWorld(t, 1)
+	w.crashes = func(_ int, _ bool, p *prog.Prog) bool { return has(p, selD) }
+	st := w.run()
+	if st.Result != ringVerified || !equalInts(st.SlotCulprit, []int{3}) {
+		t.Fatalf("result %q slot culprit %v, want verified [3] (D, newer than the marker); probes:\n%s",
+			st.Result, st.SlotCulprit, strings.Join(w.probes, "\n"))
+	}
+	if st.HangID != 13 || len(st.Slots) != 4 {
+		t.Errorf("H = %d over %d slots, want the newest slot (13) over all 4", st.HangID, len(st.Slots))
+	}
+	if got := w.checkpoint("crash_slot_state.json").CrashedAt["f"]; got != 3 {
+		t.Errorf("crashed_at[f] = %d, want 3 (D)", got)
+	}
+	if !strings.Contains(st.BenchCall, "syz_IOConnectCallMethod") {
+		t.Errorf("bench call %q", st.BenchCall)
+	}
+}
+
+// The hang pipeline still trusts the marker: a hang leaves the kernel running,
+// so the marker reaches the disk, and the slots behind it never ran.
+func TestHangRingStillCutsAtTheMarker(t *testing.T) {
+	tgt, err := prog.GetTarget("darwin", "amd64")
+	if err != nil {
+		t.Skipf("darwin target unavailable: %v", err)
+	}
+	w := newRingWorld(t, 1)
+	entries, hid, _, err := loadHangRing(tgt, w.ring, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hid != 12 || len(entries) != 3 {
+		t.Errorf("hang mode: H = %d over %d slots, want 12 over 3 (D queued behind)", hid, len(entries))
+	}
+	entries, hid, _, err = loadHangRing(tgt, w.ring, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hid != 13 || len(entries) != 4 {
+		t.Errorf("crash mode: H = %d over %d slots, want 13 over 4", hid, len(entries))
+	}
+}
+
+// A probe the executor could not run is retried; it is never a "no crash". On
+// 10/12 a syz-ring-repro built without the executor's revision failed every
+// session, and each crash-ring job ended no-repro on step 0 without a single
+// program having run.
+func TestRingCrashRetriesAProbeTheExecutorDidNotRun(t *testing.T) {
+	w := newCrashWorld(t, 1)
+	w.crashes = func(_ int, _ bool, p *prog.Prog) bool { return has(p, selH) }
+	fails := 1
+	inner := execSequence
+	execSequence = func(tgt *prog.Target, progs []*prog.Prog) (seqResult, error) {
+		if fails > 0 {
+			fails--
+			return seqResult{Hung: -1}, fmt.Errorf("aborting RPC server: mismatching revisions")
+		}
+		return inner(tgt, progs)
+	}
+	st := w.run()
+	if st.Result != ringVerified {
+		t.Fatalf("result %q, want verified after one retried executor failure", st.Result)
+	}
+}
+
+func TestRingCrashUnrunProbeEndsTheLaunchWithoutAVerdict(t *testing.T) {
+	w := newCrashWorld(t, 1)
+	calls := 0
+	execSequence = func(*prog.Target, []*prog.Prog) (seqResult, error) {
+		calls++
+		return seqResult{Hung: -1}, fmt.Errorf("aborting RPC server: mismatching revisions")
+	}
+	outcome, msg := w.launch()
+	if outcome != "exit" || !strings.Contains(msg, "could not run probe") {
+		t.Fatalf("outcome %q msg %q, want an exit for an unrun probe", outcome, msg)
+	}
+	if calls != maxProbeAttempts {
+		t.Errorf("%d attempts, want %d", calls, maxProbeAttempts)
+	}
+	if st := w.state(); st.Result != "" {
+		t.Errorf("result %q recorded for a probe that never ran", st.Result)
+	}
+	if s := w.checkpoint("crash_slot_state.json"); len(s.Memo) != 0 || s.Attempting != "" {
+		t.Errorf("memo %v attempting %q, want nothing decided", s.Memo, s.Attempting)
 	}
 }

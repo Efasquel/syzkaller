@@ -18,7 +18,8 @@ crashing until you rebuild, which you don't do mid-campaign):
   - On confirmation, classify from the minimized sequence by (distinct calls D,
     call count N). "Call" here is whatever syz-ring-repro blames -- an external
     method or an IOConnectTrap; both are named syscalls and suppress identically:
-      HARD        (D==1, N==1): the call alone crashes      -> permanent disable.
+      HARD        (D==1, N==1): the call alone crashes      -> disable (crash
+                                benches go on probation, see below).
       REPETITION  (D==1, N>1):  single-call state buildup -> TOLERATE (stay
                                 enabled), escalate to disable only if it recurs
                                 TOLERATE_BUDGET times (cost outweighs coverage).
@@ -32,6 +33,16 @@ crashing until you rebuild, which you don't do mid-campaign):
   - A crash that fires while we believed it suppressed is an ESCAPE: a new trigger
     path for the same signature -> classify and fold it in (a sig may own several
     groups). No pinning.
+  - PROBATION (crash benches only): a disabled crash record -- a HARD culprit,
+    an escalated REPETITION, a verified CRASH_RING culprit or an unverified
+    exhausted lead -- is lifted once the item has had no new coverage for
+    max(probation_min_s, probation_gap_factor x the gap between its last two
+    coverage increases), counted from the later of the last increase and the
+    bench (probation_due; defaults 30 min and 2). Its selectors come back in;
+    the record stays. If the SAME signature recurs while on probation it is
+    re-benched at once (no triage, not an escape) and the timer restarts from
+    the re-bench. Hang benches (hang:<id>, hang-known:<id>, origin "hang") are
+    never lifted. The coordinator can turn probation off (crash_probation).
 
 Opt-in path (reuse_known_culprits, campaign-planning.md §3): when the global bug
 ledger already proves a signature -- it maps to a bug with a VERIFIED reproducer
@@ -66,6 +77,12 @@ RINGREPRO_BIN = Path(os.environ.get(
 # Categories / dispositions.
 HARD, REPETITION, SOFT, SUSPECT = "HARD", "REPETITION", "SOFT", "SUSPECT"
 DISABLED, TOLERATED, ROTATING, SUSPECTED = "disabled", "tolerated", "rotating", "suspect"
+# A crash bench temporarily lifted (see probation_due): the record keeps its
+# culprit and history, its selectors are back in, and a recurrence re-benches.
+PROBATION = "probation"
+# What a record was benched for. Records written before the field existed are
+# told apart by key: every hang key starts with "hang" (hang:<id>, hang-known:<id>).
+CRASH, HANG = "crash", "hang"
 
 # Tunable defaults (persisted per state under "params"; see design §14).
 DEFAULT_PARAMS = {
@@ -73,6 +90,11 @@ DEFAULT_PARAMS = {
     "tolerate_budget": 4,  # tolerated REPETITION reboots before escalating to disable
     "stall_threshold": 20000,    # execs-without-new-coverage that triggers a rotation
     "rotate_cap": 200000,        # absolute execs-per-rotation safety cap
+    # Crash-bench probation (probation_due): lift a crash bench once the item
+    # has gone max(probation_min_s, probation_gap_factor x the gap between its
+    # last two coverage increases) without new coverage. Wall-clock seconds.
+    "probation_min_s": 1800,
+    "probation_gap_factor": 2,
 }
 
 
@@ -177,6 +199,7 @@ def escalate_repetition(state, rec, now):
     _add_hard(state, rec["culprit_selectors"][:1])
     rec["category"] = REPETITION
     rec["disposition"] = DISABLED
+    rec["benched_at"] = now
 
 
 def add_path(state, rec, distinct, now):
@@ -219,6 +242,7 @@ def on_crash(state, sig, seq=None, now=None):
     if rec is None:
         rec = {
             "crash_id": sig,
+            "origin": origin_of(sig),
             "culprit_selectors": distinct,
             "minimized_sequence": (list(seq) if have else None),
             "category": SUSPECT,
@@ -240,8 +264,13 @@ def on_crash(state, sig, seq=None, now=None):
     rec["last_seen"] = now
     disp = rec["disposition"]
 
+    # (0) A crash bench on probation recurred: re-bench it as it was. Not an
+    # escape -- the selectors were enabled on purpose -- so nothing to re-learn.
+    if disp == PROBATION:
+        rebench(state, sig, now, counted=True)
+        decision = "probation-recurred"
     # (1) A crash we believed suppressed fired anyway -> a NEW trigger path.
-    if disp in (DISABLED, ROTATING):
+    elif disp in (DISABLED, ROTATING):
         rec["escaped_count"] += 1
         add_path(state, rec, distinct, now)
         decision = "escape"
@@ -263,6 +292,7 @@ def on_crash(state, sig, seq=None, now=None):
         if cat == HARD:
             _add_hard(state, distinct)
             rec["disposition"] = DISABLED
+            rec["benched_at"] = now
         elif cat == SOFT:
             add_soft_group(state, distinct, sig, now)
             rec["disposition"] = ROTATING
@@ -334,6 +364,7 @@ def bench_lead(state, sig, seq, source, now=None, verified=False):
     else:
         _add_hard(state, distinct)
         cat, disp = HARD, DISABLED
+        rec["benched_at"] = now
     if rec["disposition"] not in (DISABLED, ROTATING):
         rec["category"], rec["disposition"] = cat, disp
     rec.setdefault("leads", []).append(
@@ -382,6 +413,7 @@ def bench_known(state, sig, selectors, bug_id=None, now=None):
             "last_seen": now,
             "discovery_context": context,
             "known_from": bug_id,
+            "origin": origin_of(sig),
         }
         state["catalog"][sig] = rec
     else:
@@ -392,6 +424,7 @@ def bench_known(state, sig, selectors, bug_id=None, now=None):
         rec["category"] = HARD
         rec["disposition"] = DISABLED
         rec["known_from"] = bug_id
+    rec["benched_at"] = now
     rec["occurrence_count"] += 1
     rec["last_seen"] = now
     return {"decision": "bench-known", "category": rec["category"],
@@ -419,6 +452,134 @@ def maybe_rotate(state, exec_total, execs_since_cov):
         g["cursor"] = (g["cursor"] + 1) % len(g["members"])
     state["last_rotation_exec"] = exec_total   # kept for observability only
     return True
+
+
+# --- crash-bench probation ------------------------------------------------
+# A HARD crash bench used to be permanent. On a driver whose deep code is only
+# reachable through the call that panics, that froze coverage for the rest of
+# the run. Probation lifts a crash bench once the item has stalled for long
+# enough, and puts it straight back if the same signature recurs. Hang benches
+# are NOT in scope: a hang costs a reboot and a stuck executor every time, and
+# they stay permanent. SOFT groups have their own rotation.
+def origin_of(sig, rec=None):
+    """CRASH or HANG: the record's `origin`, else from the key (old records)."""
+    if rec and rec.get("origin") in (CRASH, HANG):
+        return rec["origin"]
+    return HANG if str(sig).startswith("hang") else CRASH
+
+
+def record_hard_selectors(rec):
+    """The single selectors a record put into the HARD set: its culprit when it
+    was classified HARD (the first one for an escalated REPETITION), each
+    single-selector lead, each single-selector escape path."""
+    out = []
+    if rec.get("category") in (HARD, REPETITION) and rec.get("culprit_selectors"):
+        out += rec["culprit_selectors"][:1]
+    for x in (rec.get("leads") or []) + (rec.get("escape_paths") or []):
+        if len(x.get("selectors") or []) == 1:
+            out += x["selectors"]
+    return sorted(set(out))
+
+
+def probation_selectors(state, sig):
+    """What lifting sig's bench would put back: its HARD selectors that are
+    benched now and that no OTHER disabled record (a hang, another crash) also
+    holds. [] when sig is not an eligible crash bench."""
+    rec = state["catalog"].get(sig)
+    if not rec or rec.get("disposition") != DISABLED or origin_of(sig, rec) != CRASH:
+        return []
+    mine = set(record_hard_selectors(rec)) & set(state["hard"])
+    for other, r in state["catalog"].items():
+        if other != sig and r.get("disposition") == DISABLED:
+            mine -= set(record_hard_selectors(r))
+    return sorted(mine)
+
+
+def coverage_increase_times(lines):
+    """Sorted distinct times at which a PC appeared for the first time, from
+    cover-log lines ("0x<pc> <unix_time>") given oldest first. A line without a
+    time still marks its PC as seen, but adds no time."""
+    seen, times = set(), set()
+    for ln in lines:
+        f = ln.split()
+        if not f or f[0] in seen:
+            continue
+        seen.add(f[0])
+        if len(f) >= 2:
+            try:
+                times.add(float(f[1]))
+            except ValueError:
+                pass
+    return sorted(times)
+
+
+def bench_epoch(rec):
+    """When the record was last (re-)benched, as epoch seconds (None if unknown).
+    Records older than benched_at fall back to their last lead, then last_seen."""
+    marks = [timefmt.to_epoch(rec[k]) for k in ("rebenched_at", "benched_at") if rec.get(k)]
+    marks = [x for x in marks if x is not None]
+    if marks:
+        return max(marks)
+    leads = rec.get("leads") or []
+    return timefmt.to_epoch((leads[-1].get("at") if leads else None) or rec.get("last_seen"))
+
+
+def probation_due(state, rec, now, cover_times):
+    """The probation timer for one crash bench. Pure.
+
+    t_last/t_prev are the item's last two coverage increases (epoch seconds),
+    gap = t_last - t_prev (0 with fewer than two), and
+    t_ref = max(t_last, the record's latest (re-)bench) -- so a bench placed on
+    a run that had already stalled still waits a full window. Due when
+    now - t_ref >= max(probation_min_s, probation_gap_factor x gap).
+    Returns {"due", "t_last", "gap", "wait", "idle"}.
+    """
+    times = sorted(cover_times or [])
+    t_last = times[-1] if times else None
+    gap = (times[-1] - times[-2]) if len(times) >= 2 else 0.0
+    wait = max(float(_p(state, "probation_min_s")), _p(state, "probation_gap_factor") * gap)
+    refs = [x for x in (t_last, bench_epoch(rec)) if x is not None]
+    t_ref = max(refs) if refs else now
+    idle = now - t_ref
+    return {"due": idle >= wait, "t_last": t_last, "gap": gap, "wait": wait, "idle": idle}
+
+
+def unbench(state, sig, now=None, timer=None):
+    """Put sig's crash bench on probation: its selectors leave the HARD set
+    (the record, its culprit and history stay). Returns the selectors lifted,
+    [] when there is nothing to lift (not eligible, or all held by others)."""
+    now = now or now_iso()
+    sels = probation_selectors(state, sig)
+    if not sels:
+        return []
+    rec = state["catalog"][sig]
+    state["hard"] = sorted(set(state["hard"]) - set(sels))
+    rec["disposition"] = PROBATION
+    rec["origin"] = CRASH
+    rec["probation_selectors"] = sels
+    rec["unbenched_at"] = now
+    rec["windows"] = rec.get("windows", 0) + 1
+    if timer:
+        rec["probation_gap_s"] = round(timer["gap"], 1)
+        rec["probation_wait_s"] = round(timer["wait"], 1)
+    return sels
+
+
+def rebench(state, sig, now=None, counted=False):
+    """A crash on probation recurred: back to DISABLED with the same selectors
+    and category, the re-bench time set (it restarts the timer). `counted`:
+    the caller (on_crash) already counted the occurrence."""
+    now = now or now_iso()
+    rec = state["catalog"][sig]
+    _add_hard(state, rec.get("probation_selectors") or record_hard_selectors(rec))
+    rec["disposition"] = DISABLED
+    rec["rebenched_at"] = now
+    rec["probation_recurrences"] = rec.get("probation_recurrences", 0) + 1
+    if not counted:
+        rec["occurrence_count"] += 1
+        rec["last_seen"] = now
+    return {"decision": "probation-recurred", "category": rec["category"],
+            "disposition": rec["disposition"], "disabled": disabled_set(state)}
 
 
 # --- culprit -> sequence ----------------------------------------------------
@@ -634,6 +795,10 @@ def cmd_status(args):
             print("  %s %-10s %-9s occ=%d rep=%d esc=%d culprit=%s"
                   % (sig, c["category"], c["disposition"], c["occurrence_count"],
                      c["repetition_count"], c["escaped_count"], c["culprit_selectors"]))
+            if c.get("windows"):
+                print("    probation: %d window(s), last unbenched %s%s"
+                      % (c["windows"], c.get("unbenched_at"),
+                         ", re-benched %s" % c["rebenched_at"] if c.get("rebenched_at") else ""))
 
 
 def cmd_replay_list(args):

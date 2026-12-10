@@ -427,3 +427,126 @@ class CommentedConfig(unittest.TestCase):
     def test_plain_json_is_unchanged(self):
         p = self._write(json.dumps({"enable_syscalls": ["syz_IOServiceClose"]}))
         self.assertEqual(q.read_config(p), {"enable_syscalls": ["syz_IOServiceClose"]})
+
+
+class Probation(unittest.TestCase):
+    """Crash benches are lifted after a coverage stall; hang benches never."""
+
+    T0 = 1_700_000_000.0
+
+    def iso(self, epoch):
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+    def benched(self, sig="sigC", sel="C", at=None):
+        s = fresh(confirm=1)
+        q.on_crash(s, sig, [sel], now=self.iso(at if at is not None else self.T0))
+        self.assertEqual(s["catalog"][sig]["disposition"], q.DISABLED)
+        return s
+
+    def test_defaults(self):
+        self.assertEqual(q.DEFAULT_PARAMS["probation_min_s"], 1800)
+        self.assertEqual(q.DEFAULT_PARAMS["probation_gap_factor"], 2)
+
+    def test_gap_rule(self):
+        s = self.benched(at=self.T0)
+        rec = s["catalog"]["sigC"]
+        # last increases 2h apart, the last one after the bench: wait 4h from it
+        times = [self.T0 + 100, self.T0 + 100 + 7200]
+        t_last = times[-1]
+        self.assertFalse(q.probation_due(s, rec, t_last + 4 * 3600 - 1, times)["due"])
+        r = q.probation_due(s, rec, t_last + 4 * 3600, times)
+        self.assertTrue(r["due"])
+        self.assertEqual((r["gap"], r["wait"], r["t_last"]), (7200, 14400, t_last))
+
+    def test_minimum_applies_for_a_small_gap(self):
+        s = self.benched(at=self.T0)
+        rec = s["catalog"]["sigC"]
+        times = [self.T0 + 10, self.T0 + 20]
+        self.assertFalse(q.probation_due(s, rec, self.T0 + 20 + 1799, times)["due"])
+        self.assertTrue(q.probation_due(s, rec, self.T0 + 20 + 1800, times)["due"])
+
+    def test_fewer_than_two_increases(self):
+        s = self.benched(at=self.T0)
+        rec = s["catalog"]["sigC"]
+        for times in ([], [self.T0 - 50]):
+            r = q.probation_due(s, rec, self.T0 + 1800, times)
+            self.assertEqual(r["gap"], 0)
+            self.assertTrue(r["due"])
+            self.assertFalse(q.probation_due(s, rec, self.T0 + 1799, times)["due"])
+
+    def test_rebench_guard(self):
+        """A bench placed on a run that stalled long ago waits from the bench."""
+        s = self.benched(at=self.T0)
+        rec = s["catalog"]["sigC"]
+        times = [self.T0 - 20000, self.T0 - 10000]     # gap 10000 -> wait 20000
+        self.assertFalse(q.probation_due(s, rec, self.T0 + 19999, times)["due"])
+        self.assertTrue(q.probation_due(s, rec, self.T0 + 20000, times)["due"])
+
+    def test_coverage_increase_times(self):
+        lines = ["0x1 100\n", "0x2 100\n", "0x1 150\n", "0x3\n", "0x3 170\n",
+                 "0x4 200\n", "\n", "0x5 bad\n"]
+        self.assertEqual(q.coverage_increase_times(lines), [100.0, 200.0])
+
+    def test_unbench_and_recurrence(self):
+        s = self.benched()
+        self.assertEqual(q.unbench(s, "sigC", "later", {"gap": 5.0, "wait": 1800.0}), ["C"])
+        rec = s["catalog"]["sigC"]
+        self.assertEqual(q.disabled_set(s), [])
+        self.assertEqual((rec["disposition"], rec["windows"], rec["unbenched_at"]),
+                         (q.PROBATION, 1, "later"))
+        res = q.on_crash(s, "sigC", None, now=self.iso(self.T0 + 5000))
+        self.assertEqual(res["decision"], "probation-recurred")
+        self.assertEqual(q.disabled_set(s), ["C"])
+        self.assertEqual(rec["disposition"], q.DISABLED)
+        self.assertEqual(rec["escaped_count"], 0)
+        self.assertEqual(rec["probation_recurrences"], 1)
+        self.assertEqual(q.bench_epoch(rec), self.T0 + 5000)
+        q.unbench(s, "sigC")
+        self.assertEqual(rec["windows"], 2)
+
+    def test_hang_benches_never_lifted(self):
+        s = fresh()
+        q.bench_lead(s, "hang:t1", ["H"], "p", verified=True)
+        q.bench_lead(s, "hang-known:k1", ["K"], "p", verified=True)
+        self.assertEqual(s["catalog"]["hang:t1"]["origin"], q.HANG)
+        self.assertEqual(q.probation_selectors(s, "hang:t1"), [])
+        self.assertEqual(q.unbench(s, "hang-known:k1"), [])
+        self.assertEqual(q.disabled_set(s), ["H", "K"])
+
+    def test_selector_shared_with_a_hang_stays(self):
+        s = self.benched(sel="H")
+        q.bench_lead(s, "hang:t1", ["H"], "p", verified=True)
+        self.assertEqual(q.unbench(s, "sigC"), [])
+        self.assertEqual(s["catalog"]["sigC"]["disposition"], q.DISABLED)
+
+    def test_verified_and_exhausted_leads_in_scope(self):
+        s = fresh()
+        q.bench_lead(s, "sigV", ["V"], "culprit.syz", verified=True)
+        q.bench_lead(s, "sigE", ["E"], "lead.syz")
+        self.assertEqual(q.probation_selectors(s, "sigV"), ["V"])
+        self.assertEqual(q.probation_selectors(s, "sigE"), ["E"])
+
+    def test_soft_groups_untouched(self):
+        s = fresh(confirm=1)
+        q.on_crash(s, "sigS", ["A", "B"])
+        self.assertEqual(q.probation_selectors(s, "sigS"), [])
+
+    def test_old_state_without_origin(self):
+        s = self.benched()
+        q.bench_lead(s, "hang:t2", ["H"], "p", verified=True)
+        for rec in s["catalog"].values():
+            rec.pop("origin", None)
+            rec.pop("benched_at", None)
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "q.json")
+            with open(p, "w") as f:
+                json.dump(s, f)
+            s2 = q.load_state(p)
+        self.assertEqual(s2["params"]["probation_min_s"], 1800)
+        self.assertEqual(q.origin_of("sigC", s2["catalog"]["sigC"]), q.CRASH)
+        self.assertEqual(q.origin_of("hang:t2", s2["catalog"]["hang:t2"]), q.HANG)
+        self.assertEqual(q.probation_selectors(s2, "sigC"), ["C"])
+        self.assertEqual(q.probation_selectors(s2, "hang:t2"), [])
+        # no benched_at: the timer counts from last_seen
+        self.assertEqual(q.bench_epoch(s2["catalog"]["sigC"]), self.T0)

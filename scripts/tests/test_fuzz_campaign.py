@@ -5043,3 +5043,122 @@ class ResultsCommitThrottleTest(unittest.TestCase):
         """The (re)start already committed, so a run shorter than the interval
         adds no corpus commit of its own."""
         self.assertEqual(self._commits(10 ** 6), [])
+
+
+class CrashProbationTest(unittest.TestCase):
+    """Crash benches are lifted after a coverage stall (quarantine PROBATION)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.work = self.dir / "work"
+        (self.work / "results").mkdir(parents=True)
+        self.cfg = str(write_cfg(self.dir, {"target": "darwin/arm64", "workdir": str(self.work),
+                                            "enable_syscalls": ["C", "H", "D"]}))
+        self.lines = []
+        self.patches = [mock.patch.object(fc, "STATE_DIR", self.dir / "state"),
+                        mock.patch.object(fc, "log", self.lines.append)]
+        for p in self.patches:
+            p.start()
+        fc._COVER_TIMES_MEMO.clear()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def bench(self, sig, sel, at=None):
+        qs = fc.load_qstate(self.cfg)
+        fc.qm.bench_lead(qs, sig, [sel], "p.syz", verified=True, now=at)
+        fc.save_qstate(self.cfg, qs)
+
+    def write_cover(self, t):
+        (self.work / "results" / "cover-1.log").write_text("0x1 %d\n0x2 %d\n" % (t - 600, t - 600))
+        (self.work / "cover.log").write_text("0x1 %d\n0x3 %d\n" % (t, t))
+
+    def disabled(self):
+        return json.loads(Path(self.cfg).read_text()).get("disable_syscalls", [])
+
+    def test_unbench_applies_config_and_logs(self):
+        t = int(time.time()) - 7200
+        self.write_cover(t)
+        self.bench("sigC", "C", at=timefmt_iso(t - 3600))
+        self.bench("hang:t1", "H", at=timefmt_iso(t - 3600))
+        fc.apply_disabled(self.cfg, fc.load_qstate(self.cfg))
+        self.assertEqual(self.disabled(), ["C", "H"])
+        self.assertEqual(fc.cover_increase_times(self.work), [t - 600, t])
+        self.assertTrue(fc.quarantine_probation_due({"current_config": self.cfg}, {}))
+        self.assertEqual(self.disabled(), ["H"])                 # the hang stays
+        rec = fc.load_qstate(self.cfg)["catalog"]["sigC"]
+        self.assertEqual((rec["disposition"], rec["windows"]), (fc.qm.PROBATION, 1))
+        msg = [x for x in self.lines if x.startswith("probation: unbenched C for sigC")]
+        self.assertTrue(msg and "gap 0:10" in msg[0] and "window 1" in msg[0], self.lines)
+        # nothing left to lift
+        self.assertFalse(fc.quarantine_probation_due({"current_config": self.cfg}, {}))
+
+    def test_not_due_before_the_wait(self):
+        t = int(time.time()) - 1000
+        self.write_cover(t)
+        self.bench("sigC", "C", at=timefmt_iso(t - 3600))
+        self.assertFalse(fc.quarantine_probation_due({"current_config": self.cfg}, {}))
+
+    def test_opt_out_keeps_benches(self):
+        t = int(time.time()) - 7200
+        self.write_cover(t)
+        self.bench("sigC", "C", at=timefmt_iso(t - 3600))
+        d = {"defaults": {"crash_probation": False}}
+        self.assertFalse(fc.quarantine_probation_due({"current_config": self.cfg}, d))
+        self.assertEqual(fc.load_qstate(self.cfg)["catalog"]["sigC"]["disposition"],
+                         fc.qm.DISABLED)
+
+    def _crash(self, sig):
+        s = {"name": "c", "exhausted_sigs": [], "current_config": self.cfg,
+             "triage_bug_sig": None, "incidents": [{"kind": "crash"}]}
+        with mock.patch.object(fc, "latest_panic_signature", return_value=sig), \
+             mock.patch.object(fc, "route_bug_registry") as route, \
+             mock.patch.object(fc, "begin_triage", return_value=True) as begin:
+            started = fc.handle_crash(s, {}, {"panics": ["p.panic"]})
+        route.assert_called_once()                         # still an incident
+        return s, started, begin
+
+    def test_recurrence_rebenches_without_triage(self):
+        self.bench("sigC", "C")
+        qs = fc.load_qstate(self.cfg)
+        fc.qm.unbench(qs, "sigC")
+        fc.save_qstate(self.cfg, qs)
+        s, started, begin = self._crash("sigC")
+        self.assertFalse(started)
+        begin.assert_not_called()
+        rec = fc.load_qstate(self.cfg)["catalog"]["sigC"]
+        self.assertEqual(rec["disposition"], fc.qm.DISABLED)
+        self.assertEqual(rec["escaped_count"], 0)
+        self.assertEqual(self.disabled(), ["C"])
+        self.assertEqual(s["incidents"][-1]["decision"], "re-benched (probation)")
+        self.assertIn("probation: sigC recurred in window 1; re-benched C", self.lines)
+        self.assertFalse(any("ESCAPED" in x for x in self.lines))
+
+    def test_status_shows_probation(self):
+        self.bench("sigC", "C")
+        qs = fc.load_qstate(self.cfg)
+        fc.qm.unbench(qs, "sigC")
+        out = "\n".join(fc.quarantine_lines(self.cfg, qs))
+        self.assertIn("probation since", out)
+        self.assertIn("(w1)", out)
+        self.assertIn("1 probation", out)
+
+    def test_other_signature_follows_normal_path(self):
+        self.bench("sigC", "C")
+        qs = fc.load_qstate(self.cfg)
+        fc.qm.unbench(qs, "sigC")
+        fc.qm.on_crash(qs, "sigD", None)                    # seen once already
+        fc.save_qstate(self.cfg, qs)
+        s, started, begin = self._crash("sigD")
+        self.assertTrue(started)
+        begin.assert_called_once()
+        self.assertEqual(fc.load_qstate(self.cfg)["catalog"]["sigC"]["disposition"],
+                         fc.qm.PROBATION)
+
+
+def timefmt_iso(epoch):
+    from datetime import datetime
+    return datetime.fromtimestamp(epoch).astimezone().isoformat()
