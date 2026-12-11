@@ -229,6 +229,22 @@ DEFAULTS = {
     # and the known-hangs list carries it to later items. On restores the old
     # stopgap.
     "bench_hung_programs": False,
+    # Backtrace bench: a crash triage that ends without a culprit (the ring
+    # replayed as fuzzed did not crash -- the bug needs state from before the
+    # ring) still benches the setProperties call(s) of the newest ring program
+    # when the panic went through a setProperties MIG stub. Those calls are the
+    # only way the grammar reaches the stub, so the backtrace names the call
+    # the replay could not. Benched as UNVERIFIED leads, each one HARD and on
+    # crash probation. Keyed by the panic's "Kernel UUID"; each stub is an
+    # [start, end) offset from the unslid __TEXT_EXEC base, which is how
+    # crash_fingerprint de-slides kernel frames (kernel+0x...).
+    "setprops_kernel_ranges": {
+        # 25F84 kernel.release.vmapple (KDK_26.5.2_25F84, __TEXT_EXEC 0xfffffe00072cc000)
+        "0e8e3a5b-0ede-3af5-b12a-8f2004907818": {
+            "syz_IOConnectSetCFProperties": [0x193894, 0x1939e0],        # __Xio_connect_set_properties
+            "syz_IORegistryEntrySetCFProperties": [0x192fd8, 0x193124],  # __Xio_registry_entry_set_properties
+        },
+    },
     # Before benching it, minimize the hang over the ring up to the hung program
     # to the call(s) it needs (triage.py --target-hang, see handle_hang_outcome),
     # so a hang in `create; set_value(9); create` disables set_value(9), not
@@ -1634,6 +1650,18 @@ def _scan_reports(since_epoch):
     return sorted(found, key=found.get)
 
 
+KERNEL_UUID_RE = re.compile(r"Kernel UUID:\s*([0-9A-Fa-f-]{36})")
+
+
+def panic_kernel_uuid(report):
+    """The panicked kernel's UUID (lowercase), or None."""
+    try:
+        m = KERNEL_UUID_RE.search(cf.load_panic_text(str(report)))
+    except Exception:  # noqa: BLE001 - a bad report must not stall the campaign
+        return None
+    return m.group(1).lower() if m else None
+
+
 def latest_panic_signature(s):
     """Fingerprint of the newest panic report since the last check, or None.
 
@@ -1652,7 +1680,8 @@ def latest_panic_signature(s):
         # Kept for the incident and for status: the backtrace's crashing kext is
         # how a crash outside the fuzzed driver gets noticed.
         s["last_panic"] = {"signature": sig, "title": fp.get("title"),
-                           "crashing_kext": fp.get("crashing_kext"), "report": r.name}
+                           "crashing_kext": fp.get("crashing_kext"), "report": r.name,
+                           "frames": fp.get("frames"), "kernel_uuid": panic_kernel_uuid(r)}
         try:
             s["panic_sig_watermark"] = max(s.get("panic_sig_watermark", 0.0),
                                            r.stat().st_mtime)
@@ -1813,6 +1842,9 @@ def begin_triage(s, d, sig, ring=None, hang=False):
     s["phase"] = "triaging"
     s["triage_job"] = job
     s["triage_bug_sig"] = sig
+    lp = s.get("last_panic") or {}
+    s["triage_panic"] = ({"frames": lp.get("frames"), "kernel_uuid": lp.get("kernel_uuid")}
+                         if not hang and lp.get("signature") == sig else None)
     s["triage_hang"] = bool(hang)
     s["triage_boots"] = 0
     # Not necessarily new -- the quarantine only sends confirmed recurrences and
@@ -2540,6 +2572,75 @@ def _run_triage_advance(s, d, job, advance_started):
     return st
 
 
+def setprops_stub_calls(panic, ranges_by_uuid):
+    """The setProperties call prefixes whose MIG stub is a frame of `panic`
+    ({"frames", "kernel_uuid"}), in frame order; [] when the kernel is not in
+    the table or no frame falls in a stub."""
+    ranges = (ranges_by_uuid or {}).get((panic or {}).get("kernel_uuid") or "")
+    if not ranges:
+        return []
+    hits = []
+    for f in (panic or {}).get("frames") or []:
+        if not f.startswith("kernel+0x"):
+            continue
+        off = int(f[len("kernel+"):], 16)
+        for prefix, (lo, hi) in ranges.items():
+            if lo <= off < hi and prefix not in hits:
+                hits.append(prefix)
+    return hits
+
+
+def ring_setprops_calls(ring_dir, prefixes):
+    """(program text, [call names]) of the newest ring slot (highest id=):
+    the distinct calls of that program named <prefix>$... for a prefix in
+    `prefixes`, in program order. (None, []) without a readable slot."""
+    best = None
+    for p in Path(ring_dir).glob("slot_*.syz"):
+        try:
+            head, _, body = p.read_text().partition("\n")
+            n = int(head[3:]) if head.startswith("id=") else None
+        except (OSError, ValueError):
+            continue
+        if n is not None and (best is None or n > best[0]):
+            best = (n, body)
+    if best is None:
+        return None, []
+    calls = []
+    for ln in best[1].splitlines():
+        m = re.match(r"^\s*(?:r\d+\s*=\s*)?([\w$]+)\(", ln)
+        if m and m.group(1).split("$")[0] in prefixes and m.group(1) not in calls:
+            calls.append(m.group(1))
+    return best[1], calls
+
+
+def backtrace_bench(s, d, st, sig, cfg):
+    """A crash triage found no culprit. If the panic went through a
+    setProperties MIG stub, bench the matching setProperties calls of the
+    newest ring program, each HARD, as UNVERIFIED leads (see
+    setprops_kernel_ranges). Returns True if anything was benched."""
+    stubs = setprops_stub_calls(s.get("triage_panic"),
+                                d.get("setprops_kernel_ranges",
+                                      DEFAULTS["setprops_kernel_ranges"]))
+    if not stubs or not sig or not cfg:
+        return False
+    ring = st.get("ring_buffer") or ""
+    body, calls = ring_setprops_calls(ring, stubs)
+    if not calls:
+        log("  the panic went through %s, but the newest ring program has no such call; "
+            "nothing benched from the backtrace" % "/".join(stubs))
+        return False
+    dst = evidence_root(s) / "leads" / ("%s_%s_backtrace.syz" % (sig, timefmt.now_ts()))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(body)
+    log("  backtrace bench: the panic went through %s; benching %s from the newest ring "
+        "program (UNVERIFIED, HARD, on crash probation)" % ("/".join(stubs), ", ".join(calls)))
+    done = False
+    for call in calls:
+        done |= bench_lead_program(s, cfg, sig, str(dst),
+                                   "setProperties stub in the panic backtrace", selectors=[call])
+    return done
+
+
 def _finish_triage(s, d, st, job):
     """Act on a job that ended (DONE/STUCK), then resume fuzzing."""
     stage = st.get("stage")
@@ -2585,6 +2686,8 @@ def _finish_triage(s, d, st, job):
                 "its own (kept as a lead at %s)" % st.get("conn_culprit"))
         else:
             log("  NOT benching: there is no culprit smaller than the whole ring")
+        if crash_ring and kind != CAMPAIGN_BUDGET:
+            backtrace_bench(s, d, st, sig, cfg)
         if sig and sig not in s.setdefault("exhausted_sigs", []):
             s["exhausted_sigs"].append(sig)
         if sig:
