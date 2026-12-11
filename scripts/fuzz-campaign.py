@@ -175,7 +175,7 @@ DEFAULTS = {
     "startup_fail_limit": 3,
     "startup_poll_seconds": 15,     # poll this often until the first exec
     "startup_retry_seconds": 30,    # pause before retrying a failed start
-    "triage_max_boots": 40,     # give up (halt) if triage can't reach a culprit in this many advances
+    "triage_max_boots": 40,     # stop a crash triage (hang: halt) after this many advances
     # Pause before re-running a triage advance that returned without finishing.
     # A probe that reproduces reboots the box, so an advance only returns early
     # on an error; this is a breather, not a wait for anything. It used to be
@@ -2430,6 +2430,10 @@ def start_queued_triage(s, d):
     return False
 
 
+# stuck_kind of a crash job the campaign stopped at triage_max_boots.
+CAMPAIGN_BUDGET = "campaign-budget"
+
+
 def advance_triage(s, d):
     """One boot's worth of triage. On DONE: bench the culprit + resume fuzzing.
     Counts advances and halts the campaign if triage cannot reach a culprit."""
@@ -2455,13 +2459,41 @@ def advance_triage(s, d):
         if tri.is_crash_ring(job_st):
             max_boots = max(max_boots,
                             (job_st.get("hang_max_reboots") or tri.HANG_MAX_REBOOTS) + 20)
-    if s["triage_boots"] > max_boots:
+    st = None
+    if s["triage_boots"] > max_boots and not s.get("triage_hang"):
+        st = triage_state(job)
+        if st:
+            # A crash job out of advances: end it STUCK as triage.py would, and
+            # treat the signature like a no-repro one (exhausted; recurrences
+            # bench a lead, on probation like any crash bench) instead of
+            # halting the whole campaign on it.
+            st["stuck_at"] = st.get("stage")
+            st["stage"] = tri.STUCK
+            st["stuck_kind"] = CAMPAIGN_BUDGET
+            st["stuck_reason"] = (
+                "the campaign's triage budget of %d advances ran out at stage %s "
+                "before a culprit was reached" % (max_boots, st["stuck_at"]))
+            tri.save_job(st)
+            log("triage %s: %d advances > cap %d at stage %s; stopping the job "
+                "(%s) and resuming fuzzing instead of halting"
+                % (job, s["triage_boots"], max_boots, st["stuck_at"], CAMPAIGN_BUDGET))
+    if s["triage_boots"] > max_boots and st is None:
         s["status"] = "halted"
         s["halt_reason"] = ("triage stuck on %s after %d boots (job %s)"
                             % (s.get("triage_bug_sig"), s["triage_boots"], job))
         save_state(s)
         log("HALT: %s" % s["halt_reason"])
         return
+    if st is None:
+        st = _run_triage_advance(s, d, job, advance_started)
+        if st is False:
+            return
+    _finish_triage(s, d, st, job)
+
+
+def _run_triage_advance(s, d, job, advance_started):
+    """Run one triage.py advance. Returns the job's state when it ended
+    (DONE/STUCK), else False (still going, or the campaign halted)."""
     # Persisted so the next boot can split this advance at the panic it may end
     # in: up to the crashing probe is minimization, after it is the reboot.
     s["triage_advance_started"] = advance_started
@@ -2495,7 +2527,7 @@ def advance_triage(s, d):
                             % (job, st["needs_reboot"].get("why")))
         save_state(s)
         log("HALT: %s" % s["halt_reason"])
-        return
+        return False
     stage = st.get("stage") if st else "?"
     if not st or stage not in ("DONE", "STUCK"):
         pause = d.get("triage_retry_seconds", DEFAULTS["triage_retry_seconds"])
@@ -2504,8 +2536,13 @@ def advance_triage(s, d):
         paused = time.time()
         wait_for_stop(s, d, pause)          # a halt or brake lands within seconds
         s["triage_seconds"] = s.get("triage_seconds", 0.0) + (time.time() - paused)
-        return
+        return False
+    return st
 
+
+def _finish_triage(s, d, st, job):
+    """Act on a job that ended (DONE/STUCK), then resume fuzzing."""
+    stage = st.get("stage")
     # STUCK is a result, not a failure, and its kind says what there is to bench:
     #   unverified  a subset crashed during the search but not again on its own.
     #               Benched as an UNVERIFIED lead -- the smallest sequence seen to
@@ -2534,12 +2571,15 @@ def advance_triage(s, d):
         # A hang triage: no signature, no bug inventory, never exhausted (the key
         # is in hang_triaged, which is what keeps it from a second triage).
         hang_result = finish_hang_triage(s, d, st, job, cfg)
-    elif kind in tri.NO_CULPRIT_KINDS or kind == "hang" or (crash_ring and not verified):
+    elif (kind in tri.NO_CULPRIT_KINDS or kind in ("hang", CAMPAIGN_BUDGET)
+          or (crash_ring and not verified)):
         if kind == "hang" and d.get("bench_hung_programs", DEFAULTS["bench_hung_programs"]):
             bench_hang(s, job, cfg, st.get("hang_culprit"))
         elif kind == "hang":
             log("  the search kept hanging; NOT benching the hung program "
                 "(unverified; bench_hung_programs off)")
+        elif kind == CAMPAIGN_BUDGET:
+            log("  NOT benching: the campaign's triage budget ran out before a culprit")
         elif kind == "unverified":
             log("  NOT benching: the culprit crashed during the search but not again on "
                 "its own (kept as a lead at %s)" % st.get("conn_culprit"))
@@ -3127,6 +3167,14 @@ def supervise(s, d, sid, budget):
             last_et = et
             s["last_exec_total"] = et
             last_progress = now
+            # A run that has executed crashloop_min_execs programs is healthy:
+            # the fast crashes before it were not a loop. Counting only at
+            # crashes let probation windows (a benched call re-enabled, a fast
+            # crash, hours of healthy fuzzing) add up to a crash-loop halt.
+            if et >= d["crashloop_min_execs"] and s.get("consec_fast_crashes"):
+                log("run healthy (%d programs executed): crash-loop counter %d -> 0"
+                    % (et, s["consec_fast_crashes"]))
+                s["consec_fast_crashes"] = 0
         elif (now - last_progress) >= hang_after:
             # NOT gated on `et is not None`. It used to be, on both branches, so a
             # manager that stopped reporting exec_total at all -- which is what a
