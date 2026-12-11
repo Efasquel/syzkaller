@@ -425,6 +425,8 @@ class TriageOutcomeTest(unittest.TestCase):
         self.s.update({"phase": "triaging", "triage_job": "camp_t1",
                        "triage_bug_sig": "SIG1", "current_config": str(self.cfg)})
 
+        self.saved_jobs = []
+
     def tearDown(self):
         self._tmp.cleanup()
 
@@ -437,9 +439,11 @@ class TriageOutcomeTest(unittest.TestCase):
              mock.patch.object(fc, "wait_for_stop", lambda *a, **k: None), \
              mock.patch.object(fc, "attribute_bug", lambda *a, **k: None), \
              mock.patch.object(fc, "culprit_sequence", lambda c: list(selectors)), \
+             mock.patch.object(fc.tri, "save_job", lambda st: self.saved_jobs.append(dict(st))), \
              mock.patch.object(fc, "save_state", lambda st: None):
             fc.advance_triage(self.s, dict(fc.DEFAULTS, **opts))
         return runs
+
 
     def disabled(self):
         return json.loads(self.cfg.read_text()).get("disable_syscalls", [])
@@ -552,10 +556,39 @@ class TriageOutcomeTest(unittest.TestCase):
         self.advance({"stage": "CRASH_RING", "crash_ring": True, "hang_max_reboots": 30})
         self.assertNotEqual(self.s["status"], "halted")
         self.assertEqual(self.s["phase"], "triaging")
-        # A merge-pipeline job keeps the plain advance cap.
+        # A merge-pipeline job keeps the plain advance cap (and past it is
+        # stopped, not halted on: see test_a_crash_job_over_the_cap_...).
         self.s["triage_boots"] = fc.DEFAULTS["triage_max_boots"] + 5
-        self.advance({"stage": "MINIMIZE_CONN"})
+        runs = self.advance({"stage": "MINIMIZE_CONN"})
+        self.assertEqual(runs, [])
+        self.assertEqual(self.s["phase"], "fuzzing")
+
+    def test_a_crash_job_over_the_cap_is_stopped_and_exhausted(self):
+        """Past triage_max_boots a crash job ends STUCK (campaign-budget), its
+        signature is exhausted like a no-repro one, and fuzzing resumes."""
+        self.s["status"] = "running"
+        self.s["triage_boots"] = fc.DEFAULTS["triage_max_boots"]
+        runs = self.advance({"stage": "MINIMIZE_CALLS", "name": "camp_t1"})
+        self.assertEqual(runs, [])                       # no further advance run
+        self.assertEqual(self.s["status"], "running")    # not halted
+        self.assertEqual(self.s["phase"], "fuzzing")
+        self.assertIsNone(self.s["triage_job"])
+        self.assertEqual(self.s["triage_boots"], 0)
+        self.assertEqual(self.s["exhausted_sigs"], ["SIG1"])
+        self.assertEqual(self.s["exhausted_why"], {"SIG1": fc.CAMPAIGN_BUDGET})
+        self.assertEqual(self.disabled(), [])
+        self.assertEqual(len(self.saved_jobs), 1)
+        job = self.saved_jobs[0]
+        self.assertEqual((job["stage"], job["stuck_kind"], job["stuck_at"]),
+                         ("STUCK", fc.CAMPAIGN_BUDGET, "MINIMIZE_CALLS"))
+
+    def test_a_hang_job_over_the_cap_still_halts(self):
+        self.s["triage_hang"] = True
+        self.s["triage_boots"] = 10 ** 6
+        self.advance({"stage": "MINIMIZE_CALLS"})
         self.assertEqual(self.s["status"], "halted")
+        self.assertIn("triage stuck", self.s["halt_reason"])
+        self.assertEqual(self.saved_jobs, [])
 
 
 class SecondBugTest(unittest.TestCase):
@@ -1483,6 +1516,41 @@ class HangDetectionTest(unittest.TestCase):
              mock.patch.object(fc, "stuck_executor_seconds", lambda dd, sid=None: None), \
              mock.patch.object(fc, "session", lambda *a, **k: (0, "")):
             self.assertEqual(fc.supervise(s, d, "sid", budget=0), "budget")
+
+    def _healthy_run(self, execs, consec):
+        s = fc.init_state("camp")
+        s.update({"session_id": "sid", "current_config": "/x.cfg",
+                  "consec_fast_crashes": consec})
+        d = dict(fc.DEFAULTS, hang_after_seconds=9999, poll_seconds=600, name="camp")
+        clock = [0.0]
+
+        def fake_wait(st, dd, seconds):
+            clock[0] += seconds
+
+        alive = {"found": True, "pid_alive": True, "exec_total": execs,
+                 "run_started_epoch": time.time(), "fuzz_started_epoch": time.time()}
+        with mock.patch.object(fc, "STATE_DIR", self.dir), \
+             mock.patch.object(fc, "load_state", lambda n: s), \
+             mock.patch.object(fc, "save_state", lambda st: None), \
+             mock.patch.object(fc, "wait_for_stop", fake_wait), \
+             mock.patch.object(fc, "budget_spent", lambda st, dd: clock[0]), \
+             mock.patch.object(fc, "inspect", lambda sid: alive), \
+             mock.patch.object(fc, "breaker", lambda *a: None), \
+             mock.patch.object(fc, "quarantine_rotate_due", lambda st: False), \
+             mock.patch.object(fc, "stuck_executor_seconds", lambda dd, sid=None: None), \
+             mock.patch.object(fc, "session", lambda *a, **k: (0, "")):
+            self.assertEqual(fc.supervise(s, d, "sid", budget=1200), "budget")
+        return s
+
+    def test_a_healthy_run_resets_the_crash_loop_counter(self):
+        """Probation windows crash fast, then fuzzing runs healthily for 30 min;
+        without a reset the windows added up to a crash-loop halt."""
+        s = self._healthy_run(fc.DEFAULTS["crashloop_min_execs"], consec=9)
+        self.assertEqual(s["consec_fast_crashes"], 0)
+
+    def test_a_run_below_min_execs_keeps_the_crash_loop_counter(self):
+        s = self._healthy_run(fc.DEFAULTS["crashloop_min_execs"] - 1, consec=9)
+        self.assertEqual(s["consec_fast_crashes"], 9)
 
     def test_budget_wakes_at_the_deadline_not_the_next_poll(self):
         """A check that lands 54s short of the budget must not sleep a full
