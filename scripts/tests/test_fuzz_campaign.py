@@ -916,6 +916,85 @@ class ExhaustedRecurrenceTest(unittest.TestCase):
         self.assertEqual(disabled, ["syz_IOConnectCallMethod$Foo_2"])
 
 
+class BacktraceBenchTest(unittest.TestCase):
+    """A crash triage that ends without a culprit still benches the
+    setProperties calls of the newest ring program when the panic backtrace
+    goes through a setProperties MIG stub (setprops_kernel_ranges)."""
+
+    UUID = "0e8e3a5b-0ede-3af5-b12a-8f2004907818"
+    CONN = "syz_IOConnectSetCFProperties$IONetworkUserClient_props"
+    CONN2 = "syz_IOConnectSetCFProperties$IOUserEthernetResourceUserClient_props"
+    REG = "syz_IORegistryEntrySetCFProperties$IONetworkInterface_props"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.cfg = write_cfg(self.dir, {"target": "darwin/arm64", "enable_syscalls": ["a"]})
+        self.ring = self.dir / "ring_buffer"
+        self.ring.mkdir()
+        (self.ring / "slot_0000.syz").write_text("id=4\n%s(r0, 0x0)\n" % self.CONN2)
+        self.newest(self.CONN, self.REG)
+        self.s = fc.init_state("camp")
+        self.s["current_config"] = str(self.cfg)
+        self.s["triage_panic"] = {"kernel_uuid": self.UUID,
+                                  "frames": ["kernel+0x619e8", "IONetworkingFamily+0x13b50",
+                                             "kernel+0x877d08", "kernel+0x193968", "?"]}
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def newest(self, *calls):
+        lines = ["r0 = syz_IOServiceOpen$IONetworkInterface_IONetworkUserClient(0x0)",
+                 "syz_IOConnectCallMethod$IONetworkUserClient_1(r0)"]
+        lines += ["%s(r0, &(0x7f0000000000)='<dict/>')" % c for c in calls]
+        (self.ring / "slot_0001.syz").write_text("id=9\n" + "\n".join(lines) + "\n")
+
+    def bench(self, d=None):
+        st = {"ring_buffer": str(self.ring)}
+        with mock.patch.object(fc, "STATE_DIR", self.dir / "state"), \
+             mock.patch.object(fc, "evidence_root", lambda s: self.dir / "ev"):
+            done = fc.backtrace_bench(self.s, d or dict(fc.DEFAULTS), st, "SIG1", str(self.cfg))
+            disabled = json.loads(self.cfg.read_text()).get("disable_syscalls", [])
+            rec = fc.load_qstate(str(self.cfg))["catalog"].get("SIG1")
+        return done, disabled, rec
+
+    def test_stub_ranges_match_the_25F84_bef4_frames(self):
+        self.assertEqual(fc.setprops_stub_calls(self.s["triage_panic"],
+                                                fc.DEFAULTS["setprops_kernel_ranges"]),
+                         ["syz_IOConnectSetCFProperties"])
+
+    def test_connect_stub_benches_only_connect_calls_of_the_newest_slot(self):
+        done, disabled, rec = self.bench()
+        self.assertTrue(done)
+        self.assertEqual(disabled, [self.CONN])           # not REG, not the older slot's CONN2
+        self.assertEqual(rec["category"], "HARD")
+        self.assertFalse(rec["leads"][0]["verified"])
+
+    def test_every_matching_call_is_benched_hard(self):
+        self.newest(self.CONN, self.CONN2, self.CONN)
+        done, disabled, rec = self.bench()
+        self.assertTrue(done)
+        self.assertEqual(sorted(disabled), sorted([self.CONN, self.CONN2]))
+        self.assertEqual([l["selectors"] for l in rec["leads"]], [[self.CONN], [self.CONN2]])
+        self.assertEqual(rec["disposition"], "disabled")   # HARD each, not a rotating group
+
+    def test_no_bench_without_a_stub_frame(self):
+        self.s["triage_panic"]["frames"] = ["kernel+0x619e8", "IONetworkingFamily+0x13b50"]
+        self.assertEqual(self.bench()[:2], (False, []))
+
+    def test_no_bench_on_an_unknown_kernel(self):
+        self.s["triage_panic"]["kernel_uuid"] = "00000000-0000-0000-0000-000000000000"
+        self.assertEqual(self.bench()[:2], (False, []))
+
+    def test_no_bench_when_the_newest_slot_has_no_matching_call(self):
+        self.newest(self.REG)
+        self.assertEqual(self.bench()[:2], (False, []))
+
+    def test_no_bench_without_the_triage_panic(self):
+        self.s["triage_panic"] = None
+        self.assertEqual(self.bench()[:2], (False, []))
+
+
 class ClockTest(unittest.TestCase):
     """The three budget clocks and their lifetime totals.
 
