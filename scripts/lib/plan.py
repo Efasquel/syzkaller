@@ -69,7 +69,7 @@ DEFAULTS = {
     "crash_probation": True,
 }
 LIMITS = {
-    "max_crashes": 20,
+    "max_crashes": 100,
     "min_free_gb": 20.0,
     "crashloop_limit": 15,
 }

@@ -222,7 +222,7 @@ they name -- the experiment and its write-up -- while the rest of the folder
 - **`--copy <campaign>`** copies another campaign's plan into a new one; any
   flag given alongside overrides what it brought, even a flag set to its
   default. That is how a plan is reused.
-- **`--max-crashes` is PER ITEM** (20): an item that reaches it is **abandoned**
+- **`--max-crashes` is PER ITEM** (100): an item that reaches it is **abandoned**
   and the campaign moves on to the next one. Only when every item ended
   abandoned does the campaign halt (`HALTED/MAX_CRASHES`). For a crash-heavy
   driver, raise it at `new` time.
@@ -407,7 +407,7 @@ and a healthy run with a quick real bug read as a crash loop. Only fuzzing runs
 count: panics caused on purpose during minimization never do. A halt is a safe stop, not a
 failure — `resume` clears it.
 
-`max_crashes` (20) is **per item** and does not halt: an item that reaches
+`max_crashes` (100) is **per item** and does not halt: an item that reaches
 it is **abandoned** — recorded in `status` and in the README's Outcome table as
 a sample that ended that way — and the campaign moves on to the next one. Only
 when every item ended abandoned does it halt (`HALTED/MAX_CRASHES`). For a

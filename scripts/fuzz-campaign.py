@@ -150,7 +150,7 @@ DEFAULTS = {
     # Incidents (crash + hang) on ONE config before that config is abandoned and
     # the campaign moves to the next. It used to count the whole campaign and
     # halt it, so a crash-heavy first config starved every config after it.
-    "max_crashes": 20,
+    "max_crashes": 100,
     "min_free_gb": 20.0,        # halt if root disk drops below this
     "keep_cores": 3,            # cores retained after pruning
     # The crash-loop breaker exists to catch a PATHOLOGICAL loop -- a config that
