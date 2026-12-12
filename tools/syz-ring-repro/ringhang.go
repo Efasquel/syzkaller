@@ -257,8 +257,8 @@ type ringHangState struct {
 	AfterBench []string `json:"after_bench,omitempty"`
 }
 
-// benchCall picks the call to bench for a culprit: its last method or trap
-// call. In a 1-minimal culprit run sequentially, every call after the one that
+// benchCall picks the call to bench for a culprit: its last method, trap,
+// setProperties or method-calling open (isBenchCall). In a 1-minimal culprit run sequentially, every call after the one that
 // blocks would be removable, so the last call is the one that hangs; the
 // earlier ones only set up state (and carry most of the coverage). An async
 // call breaks that reasoning (a later call can run while it is still blocked),
@@ -270,7 +270,7 @@ func benchCall(items []seqItem) (name string, async, after []string) {
 			if c.Props.Async {
 				async = append(async, fmt.Sprintf("%s #%d", c.Meta.Name, ci))
 			}
-			if isConnectCall(c.Meta.Name) {
+			if isBenchCall(c.Meta.Name) {
 				name, after = c.Meta.Name, nil
 			} else if name != "" && ii == len(items)-1 {
 				after = append(after, c.Meta.Name)

@@ -130,6 +130,24 @@ syz_IOServiceOpen(&AUTO='AppleSSE\x00', 0x1, &AUTO=<r1=>0x0)
 	}
 }
 
+// An open that calls a method may be benched; a plain open may not.
+func TestIsBenchCall(t *testing.T) {
+	for name, want := range map[string]bool{
+		"syz_IOServiceOpenCall$Foo_0_via_Bar_Foo": true,
+		"syz_IOConnectCallMethod$Foo_1":           true,
+		"syz_IOConnectSetCFProperties$Foo":        true,
+		"syz_IOServiceOpen$Bar_Foo":               false,
+		"syz_IOServiceClose":                      false,
+	} {
+		if got := isBenchCall(name); got != want {
+			t.Errorf("isBenchCall(%q) = %v, want %v", name, got, want)
+		}
+	}
+	if isConnectCall("syz_IOServiceOpenCall$Foo_0_via_Bar_Foo") {
+		t.Errorf("an OpenCall must stay an open for the reductions")
+	}
+}
+
 // The benched call is the culprit's last method/trap call, across the slots of
 // a multi-slot culprit; async calls and trailing closes are reported.
 func TestBenchCallIsTheLastMethod(t *testing.T) {

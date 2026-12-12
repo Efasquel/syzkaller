@@ -1898,7 +1898,7 @@ def bench_lead_program(s, cfg, key, program, why, verified=False, selectors=None
     return True
 
 
-HANG_BENCH_CALL_RE = re.compile(r"^\s*(?:r\d+\s*=\s*)?(syz_IOConnect(?:Call\w*Method|Trap\d+|SetCFProperties)[\w$]*)\(")
+HANG_BENCH_CALL_RE = re.compile(r"^\s*(?:r\d+\s*=\s*)?(syz_IOConnect(?:Call\w*Method|Trap\d+|SetCFProperties)[\w$]*|syz_IOServiceOpenCall[\w$]*)\(")
 
 
 def last_hang_call(program):
