@@ -87,6 +87,24 @@ func isConnectCall(name string) bool {
 	return isMethodCall(name) || isTrapCall(name) || isPropsCall(name)
 }
 
+// isOpenCallCall matches syz_IOServiceOpenCall$...: an open that also calls a
+// method on the new connection in the same pseudo-syscall (e.g. a user client
+// whose selector 0 creates an object from a property dictionary). It is an
+// open, not a connect call -- it produces the connection later calls use, so
+// the reductions keep treating it as one -- but it does reach the driver like
+// a method, so it is a call the campaign may bench (isBenchCall).
+func isOpenCallCall(name string) bool {
+	return strings.HasPrefix(name, "syz_IOServiceOpenCall")
+}
+
+// isBenchCall is what a culprit's bench may name: a connect call, or an open
+// that calls a method (isOpenCallCall). When a culprit's crash needs the state
+// such an open creates and every connect call after it has been benched in
+// turn, the open is the last call left that drives the driver.
+func isBenchCall(name string) bool {
+	return isConnectCall(name) || isOpenCallCall(name)
+}
+
 // isOpenCall / isCloseCall match IOServiceOpen / IOServiceClose and their
 // per-driver specializations (e.g. syz_IOServiceOpen$AppleJPEGDriver). Matching
 // by prefix is essential: a bare == would miss the $variant opens, orphaning them
